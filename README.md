@@ -15,10 +15,38 @@ cargo build -p ks-app
 target/debug/ks --version
 ```
 
+## 사용법
+
+```bash
+# Vault 초기화 (로컬 Git 자동 생성)
+ks init ~/knowledge-vault
+
+# 자료 투입과 컴파일
+ks --vault ~/knowledge-vault add ./notes/정책.md
+ks --vault ~/knowledge-vault compile
+
+# 검색과 근거 추적 질문
+ks --vault ~/knowledge-vault search "부분 예약"
+ks --vault ~/knowledge-vault ask "재고가 부족하면 주문을 어떻게 처리해?"
+
+# 4개 화면 시각 UI (127.0.0.1 전용, 세션 토큰 인증)
+ks --vault ~/knowledge-vault ui
+
+# MCP 서버 (외부 에이전트 연동)
+ks mcp --vault ~/knowledge-vault --read-only
+
+# 여러 Vault 등록과 질의, 정원사 에이전트
+ks vaults register ~/knowledge-vault --id personal --name personal
+ks ask --vaults personal,project "예약 규칙"
+ks --vault ~/knowledge-vault agent watch
+```
+
+AI 어댑터는 `vault.toml`의 `[llm] primary_adapter`로 선택합니다. 기본값은 Pi RPC(`pi`)이며, 이미 로그인한 `claude`/`codex`/`gemini` 구독 CLI와 OpenAI 호환 HTTP, Ollama를 보조 어댑터로 지원합니다. Pi를 쓰려면 `pi auth login <provider>`로 먼저 로그인하세요.
+
 ## 검증
 
 ```bash
-cargo fmt --check
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p ks-app
