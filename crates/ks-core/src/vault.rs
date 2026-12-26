@@ -1,0 +1,794 @@
+use crate::domain::{
+    ConflictId, ConflictRecord, KnowledgeNode, NodeId, NodeStatus, SourceId, SourceRecord,
+    ValidationError, valid_ulid,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub enum VaultError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        format: &'static str,
+        message: String,
+    },
+    InvalidFrontmatter {
+        path: Option<PathBuf>,
+        reason: String,
+    },
+    InvalidConfig(String),
+    Domain(ValidationError),
+    WorkerPanicked(&'static str),
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
+            Self::Parse {
+                path,
+                format,
+                message,
+            } => {
+                write!(f, "invalid {format} at {}: {message}", path.display())
+            }
+            Self::InvalidFrontmatter { path, reason } => {
+                if let Some(path) = path {
+                    write!(
+                        f,
+                        "invalid node frontmatter at {}: {reason}",
+                        path.display()
+                    )
+                } else {
+                    write!(f, "invalid node frontmatter: {reason}")
+                }
+            }
+            Self::InvalidConfig(reason) => write!(f, "invalid vault config: {reason}"),
+            Self::Domain(error) => write!(f, "{error}"),
+            Self::WorkerPanicked(worker) => write!(f, "{worker} worker thread panicked"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Domain(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<ValidationError> for VaultError {
+    fn from(value: ValidationError) -> Self {
+        Self::Domain(value)
+    }
+}
+
+fn io_error(path: &Path, source: io::Error) -> VaultError {
+    VaultError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let parent = path.parent().ok_or_else(|| {
+        VaultError::InvalidConfig(format!("path has no parent directory: {}", path.display()))
+    })?;
+    let pid = std::process::id();
+    let (temp_path, mut temp_file) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".tmp-{pid}-{sequence}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&temp_path, error)),
+        }
+    };
+
+    let write_result = temp_file
+        .write_all(bytes)
+        .and_then(|()| temp_file.sync_all());
+    if let Err(error) = write_result {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(io_error(path, error));
+    }
+    drop(temp_file);
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(io_error(path, error));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_batch(files: &[(PathBuf, Vec<u8>)]) -> Result<(), VaultError> {
+    let mut changed_files = Vec::new();
+    for (path, bytes) in files {
+        match fs::read(path) {
+            Ok(existing) if existing == *bytes => {}
+            Ok(_) => changed_files.push((path.clone(), bytes.clone())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                changed_files.push((path.clone(), bytes.clone()));
+            }
+            Err(error) => return Err(io_error(path, error)),
+        }
+    }
+    if changed_files.is_empty() {
+        return Ok(());
+    }
+    if changed_files.len() == 1 {
+        let (path, bytes) = &changed_files[0];
+        return atomic_write(path, bytes);
+    }
+    let workers = thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(changed_files.len());
+    if workers <= 1 {
+        for (path, bytes) in &changed_files {
+            atomic_write(path, bytes)?;
+        }
+        return Ok(());
+    }
+    let chunk_size = changed_files.len().div_ceil(workers);
+    thread::scope(|scope| -> Result<(), VaultError> {
+        let mut handles = Vec::new();
+        for chunk in changed_files.chunks(chunk_size) {
+            handles.push(scope.spawn(move || -> Result<(), VaultError> {
+                for (path, bytes) in chunk {
+                    atomic_write(path, bytes)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(result) => result?,
+                Err(_) => return Err(VaultError::WorkerPanicked("atomic write")),
+            }
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultConfig {
+    pub schema_version: u32,
+    pub vault_id: String,
+    pub name: String,
+    pub default_language: String,
+    pub budgets: Budgets,
+    pub git: GitConfig,
+    pub llm: LlmConfig,
+}
+
+impl VaultConfig {
+    pub fn new(name: &str) -> Self {
+        Self {
+            schema_version: 1,
+            vault_id: ulid::Ulid::generate().to_string(),
+            name: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), VaultError> {
+        if self.schema_version != 1 {
+            return Err(VaultError::InvalidConfig(format!(
+                "unsupported schema_version {}",
+                self.schema_version
+            )));
+        }
+        if !valid_ulid(&self.vault_id) {
+            return Err(VaultError::InvalidConfig(format!(
+                "vault_id is not a valid ULID: {}",
+                self.vault_id
+            )));
+        }
+        if self.name.trim().is_empty() {
+            return Err(VaultError::InvalidConfig("name is empty".to_owned()));
+        }
+        if self.budgets.root_map_max_tokens == 0 {
+            return Err(VaultError::InvalidConfig(
+                "root_map_max_tokens must be greater than zero".to_owned(),
+            ));
+        }
+        if self.budgets.topic_map_max_tokens == 0 {
+            return Err(VaultError::InvalidConfig(
+                "topic_map_max_tokens must be greater than zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            vault_id: ulid::Ulid::nil().to_string(),
+            name: "personal-kb".to_owned(),
+            default_language: "ko".to_owned(),
+            budgets: Budgets::default(),
+            git: GitConfig::default(),
+            llm: LlmConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Budgets {
+    pub root_map_max_tokens: usize,
+    pub topic_map_max_tokens: usize,
+    pub compile_context_max_nodes: usize,
+    pub ask_max_read_nodes: usize,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            root_map_max_tokens: 3000,
+            topic_map_max_tokens: 2500,
+            compile_context_max_nodes: 15,
+            ask_max_read_nodes: 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    pub auto_commit: bool,
+    pub remote: String,
+    pub branch: String,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            auto_commit: true,
+            remote: String::new(),
+            branch: "main".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub primary_adapter: String,
+    pub provider: String,
+    pub model: String,
+    pub fallback_adapter: String,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            primary_adapter: "pi".to_owned(),
+            provider: "openai-codex".to_owned(),
+            model: String::new(),
+            fallback_adapter: String::new(),
+        }
+    }
+}
+
+pub struct Vault {
+    root: PathBuf,
+    config: VaultConfig,
+}
+
+impl Vault {
+    pub fn init(root: impl AsRef<Path>, name: &str) -> Result<Self, VaultError> {
+        let root = root.as_ref().to_path_buf();
+        for directory in [
+            root.join("inbox"),
+            root.join("sources"),
+            root.join("nodes"),
+            root.join("maps"),
+            root.join("conflicts"),
+            root.join(".ks").join("runs"),
+        ] {
+            fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
+        }
+
+        let config_path = root.join("vault.toml");
+        let config = if config_path.exists() {
+            read_config(&config_path)?
+        } else {
+            let config = VaultConfig::new(name);
+            config.validate()?;
+            let serialized =
+                toml::to_string_pretty(&config).map_err(|error| VaultError::Parse {
+                    path: config_path.clone(),
+                    format: "TOML",
+                    message: error.to_string(),
+                })?;
+            atomic_write(&config_path, serialized.as_bytes())?;
+            config
+        };
+        ensure_gitignore(&root)?;
+        Ok(Self { root, config })
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let root = root.as_ref().to_path_buf();
+        let config = read_config(&root.join("vault.toml"))?;
+        Ok(Self { root, config })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config(&self) -> &VaultConfig {
+        &self.config
+    }
+
+    pub fn nodes_dir(&self) -> PathBuf {
+        self.root.join("nodes")
+    }
+
+    pub fn maps_dir(&self) -> PathBuf {
+        self.root.join("maps")
+    }
+
+    pub fn conflicts_dir(&self) -> PathBuf {
+        self.root.join("conflicts")
+    }
+
+    pub fn node_path(&self, id: &NodeId) -> PathBuf {
+        self.nodes_dir().join(format!("{id}.md"))
+    }
+
+    pub fn conflict_path(&self, id: &ConflictId) -> PathBuf {
+        self.conflicts_dir().join(format!("{id}.json"))
+    }
+
+    pub fn source_dir(&self, id: &SourceId) -> PathBuf {
+        self.root.join("sources").join(id.as_str())
+    }
+
+    pub fn source_extracted_path(&self, id: &SourceId) -> PathBuf {
+        self.source_dir(id).join("extracted.txt")
+    }
+
+    pub fn source_exists(&self, id: &SourceId) -> bool {
+        self.source_extracted_path(id).is_file()
+    }
+
+    pub fn write_node(&self, node: &KnowledgeNode) -> Result<(), VaultError> {
+        node.validate()?;
+        let serialized = serialize_node_document(node)?;
+        atomic_write(&self.node_path(&node.id), serialized.as_bytes())
+    }
+
+    pub fn read_node(&self, id: &NodeId) -> Result<KnowledgeNode, VaultError> {
+        let path = self.node_path(id);
+        let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        let node = parse_node_document(&text).map_err(|reason| VaultError::InvalidFrontmatter {
+            path: Some(path.clone()),
+            reason,
+        })?;
+        if node.id != *id {
+            return Err(VaultError::InvalidFrontmatter {
+                path: Some(path),
+                reason: format!("frontmatter id {} does not match filename id {id}", node.id),
+            });
+        }
+        Ok(node)
+    }
+
+    pub fn read_nodes(&self) -> Result<BTreeMap<NodeId, KnowledgeNode>, VaultError> {
+        let directory = self.nodes_dir();
+        let mut nodes = BTreeMap::new();
+        if !directory.exists() {
+            return Ok(nodes);
+        }
+        let mut paths = fs::read_dir(&directory)
+            .map_err(|error| io_error(&directory, error))?
+            .collect::<Result<Vec<_>, io::Error>>()
+            .map_err(|error| io_error(&directory, error))?;
+        paths.sort_by_key(|entry| entry.path());
+        let mut items = Vec::new();
+        for entry in paths {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                return Err(VaultError::InvalidFrontmatter {
+                    path: Some(path),
+                    reason: "filename is not valid UTF-8".to_owned(),
+                });
+            };
+            let id = NodeId::parse(stem).map_err(|error| VaultError::InvalidFrontmatter {
+                path: Some(path.clone()),
+                reason: error.to_string(),
+            })?;
+            items.push(id);
+        }
+        if items.len() < 16 {
+            for id in items {
+                let node = self.read_node(&id)?;
+                nodes.insert(id, node);
+            }
+            return Ok(nodes);
+        }
+
+        let workers = thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(items.len());
+        let chunk_size = items.len().div_ceil(workers);
+        let chunks = thread::scope(
+            |scope| -> Result<Vec<Vec<(NodeId, KnowledgeNode)>>, VaultError> {
+                let mut handles = Vec::new();
+                for chunk in items.chunks(chunk_size) {
+                    handles.push(scope.spawn(
+                        move || -> Result<Vec<(NodeId, KnowledgeNode)>, VaultError> {
+                            let mut local = Vec::new();
+                            for id in chunk {
+                                let node = self.read_node(id)?;
+                                local.push((id.clone(), node));
+                            }
+                            Ok(local)
+                        },
+                    ));
+                }
+                let mut chunks = Vec::new();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(result) => chunks.push(result?),
+                        Err(_) => return Err(VaultError::WorkerPanicked("node read")),
+                    }
+                }
+                Ok(chunks)
+            },
+        )?;
+        for chunk in chunks {
+            for (id, node) in chunk {
+                nodes.insert(id, node);
+            }
+        }
+        Ok(nodes)
+    }
+
+    pub fn ingest_source(
+        &self,
+        original_name: &str,
+        bytes: &[u8],
+        ingested_at: u64,
+    ) -> Result<SourceRecord, VaultError> {
+        let id = SourceId::from_bytes(bytes);
+        let directory = self.source_dir(&id);
+        let meta_path = directory.join("meta.json");
+        if meta_path.is_file() {
+            return self.read_source_record(&id);
+        }
+
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            VaultError::Domain(ValidationError::InvalidSourceRecord(format!(
+                "source bytes are not valid UTF-8: {error}"
+            )))
+        })?;
+        let extracted = normalize_source_text(text);
+        let extension = Path::new(original_name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .filter(|value| {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .unwrap_or_else(|| "txt".to_owned());
+        let record = SourceRecord {
+            id: id.clone(),
+            original_name: original_name.to_owned(),
+            extension,
+            byte_len: bytes.len() as u64,
+            extracted_len: extracted.len() as u64,
+            ingested_at,
+        };
+        record.validate()?;
+
+        fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
+        let raw_path = directory.join(format!("raw.{}", record.extension));
+        atomic_write(&raw_path, bytes)?;
+        atomic_write(&directory.join("extracted.txt"), extracted.as_bytes())?;
+        let meta = serde_json::to_string_pretty(&record).map_err(|error| VaultError::Parse {
+            path: meta_path.clone(),
+            format: "JSON",
+            message: error.to_string(),
+        })?;
+        atomic_write(&meta_path, format!("{meta}\n").as_bytes())?;
+        Ok(record)
+    }
+
+    pub fn ingest_file(
+        &self,
+        path: impl AsRef<Path>,
+        ingested_at: u64,
+    ) -> Result<SourceRecord, VaultError> {
+        let path = path.as_ref();
+        let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                VaultError::InvalidConfig(format!(
+                    "source path has no UTF-8 filename: {}",
+                    path.display()
+                ))
+            })?;
+        self.ingest_source(name, &bytes, ingested_at)
+    }
+
+    pub fn read_source_record(&self, id: &SourceId) -> Result<SourceRecord, VaultError> {
+        let path = self.source_dir(id).join("meta.json");
+        let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        let record: SourceRecord =
+            serde_json::from_str(&text).map_err(|error| VaultError::Parse {
+                path: path.clone(),
+                format: "JSON",
+                message: error.to_string(),
+            })?;
+        record.validate()?;
+        if record.id != *id {
+            return Err(VaultError::Parse {
+                path,
+                format: "JSON",
+                message: format!("source id {} does not match directory id {id}", record.id),
+            });
+        }
+        Ok(record)
+    }
+
+    pub fn read_source_extracted(&self, id: &SourceId) -> Result<String, VaultError> {
+        let path = self.source_extracted_path(id);
+        fs::read_to_string(&path).map_err(|error| io_error(&path, error))
+    }
+
+    pub fn write_conflict(&self, record: &ConflictRecord) -> Result<(), VaultError> {
+        record.validate()?;
+        let path = self.conflict_path(&record.id);
+        let serialized =
+            serde_json::to_string_pretty(record).map_err(|error| VaultError::Parse {
+                path: path.clone(),
+                format: "JSON",
+                message: error.to_string(),
+            })?;
+        atomic_write(&path, format!("{serialized}\n").as_bytes())
+    }
+
+    pub fn read_conflict(&self, id: &ConflictId) -> Result<ConflictRecord, VaultError> {
+        let path = self.conflict_path(id);
+        let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        let record: ConflictRecord =
+            serde_json::from_str(&text).map_err(|error| VaultError::Parse {
+                path: path.clone(),
+                format: "JSON",
+                message: error.to_string(),
+            })?;
+        record.validate()?;
+        if record.id != *id {
+            return Err(VaultError::Parse {
+                path,
+                format: "JSON",
+                message: format!("conflict id {} does not match filename id {id}", record.id),
+            });
+        }
+        Ok(record)
+    }
+
+    pub fn read_conflicts(&self) -> Result<BTreeMap<ConflictId, ConflictRecord>, VaultError> {
+        let directory = self.conflicts_dir();
+        let mut conflicts = BTreeMap::new();
+        if !directory.exists() {
+            return Ok(conflicts);
+        }
+        let mut paths = fs::read_dir(&directory)
+            .map_err(|error| io_error(&directory, error))?
+            .collect::<Result<Vec<_>, io::Error>>()
+            .map_err(|error| io_error(&directory, error))?;
+        paths.sort_by_key(|entry| entry.path());
+        for entry in paths {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                return Err(VaultError::Parse {
+                    path,
+                    format: "JSON",
+                    message: "filename is not valid UTF-8".to_owned(),
+                });
+            };
+            let id = ConflictId::parse(stem).map_err(|error| VaultError::Parse {
+                path: path.clone(),
+                format: "JSON",
+                message: error.to_string(),
+            })?;
+            let conflict = self.read_conflict(&id)?;
+            conflicts.insert(id, conflict);
+        }
+        Ok(conflicts)
+    }
+}
+
+fn read_config(path: &Path) -> Result<VaultConfig, VaultError> {
+    let text = fs::read_to_string(path).map_err(|error| io_error(path, error))?;
+    let config: VaultConfig = toml::from_str(&text).map_err(|error| VaultError::Parse {
+        path: path.to_path_buf(),
+        format: "TOML",
+        message: error.to_string(),
+    })?;
+    config.validate()?;
+    Ok(config)
+}
+
+fn ensure_gitignore(root: &Path) -> Result<(), VaultError> {
+    let path = root.join(".gitignore");
+    if !path.exists() {
+        return atomic_write(&path, b".ks/\n");
+    }
+    let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+    if text.lines().any(|line| line.trim() == ".ks/") {
+        return Ok(());
+    }
+    let mut next = text;
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(".ks/\n");
+    atomic_write(&path, next.as_bytes())
+}
+
+fn normalize_source_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeFrontmatter {
+    id: NodeId,
+    kind: crate::domain::NodeKind,
+    title: String,
+    summary: String,
+    status: String,
+    #[serde(default)]
+    superseded_by: Option<NodeId>,
+    #[serde(default)]
+    conflict_id: Option<ConflictId>,
+    confidence: crate::domain::Confidence,
+    #[serde(default)]
+    valid_until: Option<String>,
+    topics: Vec<crate::domain::TopicSlug>,
+    #[serde(default)]
+    entities: Vec<String>,
+    citations: Vec<crate::domain::CitationAnchor>,
+    #[serde(default)]
+    links: Vec<crate::domain::Edge>,
+    updated_at: u64,
+}
+
+impl NodeFrontmatter {
+    fn from_node(node: &KnowledgeNode) -> Self {
+        let (status, superseded_by, conflict_id) = match &node.status {
+            NodeStatus::Active => ("active".to_owned(), None, None),
+            NodeStatus::Superseded { by } => ("superseded".to_owned(), Some(by.clone()), None),
+            NodeStatus::Conflicting { conflict_id } => {
+                ("conflicting".to_owned(), None, Some(conflict_id.clone()))
+            }
+            NodeStatus::Archived => ("archived".to_owned(), None, None),
+        };
+        Self {
+            id: node.id.clone(),
+            kind: node.kind,
+            title: node.title.clone(),
+            summary: node.summary.clone(),
+            status,
+            superseded_by,
+            conflict_id,
+            confidence: node.confidence,
+            valid_until: node.valid_until.clone(),
+            topics: node.topics.clone(),
+            entities: node.entities.clone(),
+            citations: node.citations.clone(),
+            links: node.links.clone(),
+            updated_at: node.updated_at,
+        }
+    }
+
+    fn into_node(self) -> Result<KnowledgeNode, String> {
+        let status = match self.status.as_str() {
+            "active" if self.superseded_by.is_none() && self.conflict_id.is_none() => {
+                NodeStatus::Active
+            }
+            "superseded" if self.superseded_by.is_some() && self.conflict_id.is_none() => {
+                NodeStatus::Superseded {
+                    by: self.superseded_by.clone().expect("checked above"),
+                }
+            }
+            "conflicting" if self.superseded_by.is_none() && self.conflict_id.is_some() => {
+                NodeStatus::Conflicting {
+                    conflict_id: self.conflict_id.clone().expect("checked above"),
+                }
+            }
+            "archived" if self.superseded_by.is_none() && self.conflict_id.is_none() => {
+                NodeStatus::Archived
+            }
+            other => {
+                return Err(format!(
+                    "status {other} is inconsistent with superseded_by and conflict_id"
+                ));
+            }
+        };
+        let node = KnowledgeNode {
+            id: self.id,
+            kind: self.kind,
+            title: self.title,
+            summary: self.summary,
+            status,
+            confidence: self.confidence,
+            valid_until: self.valid_until,
+            topics: self.topics,
+            entities: self.entities,
+            citations: self.citations,
+            links: self.links,
+            body: String::new(),
+            updated_at: self.updated_at,
+        };
+        node.validate().map_err(|error| error.to_string())?;
+        Ok(node)
+    }
+}
+
+pub fn serialize_node_document(node: &KnowledgeNode) -> Result<String, VaultError> {
+    node.validate()?;
+    let frontmatter = NodeFrontmatter::from_node(node);
+    let yaml = serde_yaml_ng::to_string(&frontmatter).map_err(|error| VaultError::Parse {
+        path: PathBuf::from("<memory>"),
+        format: "YAML",
+        message: error.to_string(),
+    })?;
+    Ok(format!("---\n{}\n---\n\n{}", yaml.trim_end(), node.body))
+}
+
+pub fn parse_node_document(text: &str) -> Result<KnowledgeNode, String> {
+    if !text.starts_with("---\n") {
+        return Err("document does not start with a YAML frontmatter delimiter".to_owned());
+    }
+    let closing = text
+        .find("\n---\n")
+        .ok_or_else(|| "document has no closing frontmatter delimiter".to_owned())?;
+    let yaml = &text[4..closing];
+    let frontmatter: NodeFrontmatter =
+        serde_yaml_ng::from_str(yaml).map_err(|error| error.to_string())?;
+    let mut node = frontmatter.into_node()?;
+    let body_start = closing + "\n---\n".len();
+    let rest = &text[body_start..];
+    node.body = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
+    Ok(node)
+}

@@ -2,3 +2,25 @@
 //!
 //! 도메인 타입, Vault 스토리지, 검색 인덱스, 커밋 게이트, LLM 어댑터는
 //! 이후 PR에서 이 크레이트에 추가된다. 전체 구조는 `docs/architecture.md`를 따른다.
+
+pub mod domain;
+pub mod gate;
+pub mod map_gen;
+pub mod vault;
+
+pub use domain::{
+    CitationAnchor, Confidence, ConflictId, ConflictRecord, Edge, EdgeRel, ExcerptHash,
+    KnowledgeNode, NodeId, NodeKind, NodeStatus, PatchOp, SourceId, SourceRecord, TopicSlug,
+    ValidationError, VaultPatch, sha256_hex,
+};
+pub use gate::{
+    ApplyReport, GateError, conflict_id_for, extract_anchor, normalize_excerpt,
+    normalized_excerpt_hash, validate_and_apply,
+};
+pub use map_gen::{
+    MapBuild, MapError, MapReport, approx_tokens, build_maps, rebuild_maps, validate_maps,
+};
+pub use vault::{
+    Budgets, GitConfig, LlmConfig, Vault, VaultConfig, VaultError, atomic_write,
+    atomic_write_batch, parse_node_document, serialize_node_document,
+};
