@@ -7,6 +7,7 @@ pub mod domain;
 pub mod gate;
 pub mod git;
 pub mod index;
+pub mod llm;
 pub mod map_gen;
 pub mod vault;
 
