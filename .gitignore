@@ -1,0 +1,16 @@
+/target/
+/.local/
+/data/
+.pi/
+/pi/
+auth.json
+book.json
+book.lock
+*.tmp
+*.local
+*.log
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
