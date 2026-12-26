@@ -9,6 +9,8 @@ use serde_json::json;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -46,7 +48,12 @@ enum Command {
         limit: usize,
     },
     /// Ask a question with three-stage vectorless retrieval
-    Ask { question: String },
+    Ask {
+        question: String,
+        /// Answer read-only across multiple registered vault ids (comma separated)
+        #[arg(long, value_delimiter = ',')]
+        vaults: Vec<String>,
+    },
     /// Show the root map or one topic map
     Map { topic: Option<String> },
     /// Return a source excerpt with citation hash verification
@@ -76,6 +83,36 @@ enum Command {
     },
     /// List and manage registered vaults
     Vaults(VaultsArgs),
+    /// Run the Phase 3 knowledge gardener agent
+    Agent(AgentArgs),
+}
+
+#[derive(Args)]
+struct AgentArgs {
+    #[command(subcommand)]
+    action: AgentAction,
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// Watch a folder, batch ingest and compile changes, and report stale nodes
+    Watch {
+        /// Folder to watch (defaults to <vault>/inbox)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Polling interval in milliseconds
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        /// Quiet period in milliseconds before flushing a batch
+        #[arg(long, default_value_t = 300)]
+        debounce_ms: u64,
+        /// Initial exponential backoff delay in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        backoff_base_ms: u64,
+        /// Maximum exponential backoff delay in milliseconds
+        #[arg(long, default_value_t = 60000)]
+        backoff_max_ms: u64,
+    },
 }
 
 #[derive(Args)]
@@ -311,29 +348,15 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                 }
             }
         }
-        Command::Ask { question } => {
-            let service = open_service(cli.vault)?;
-            let result = service.vault_ask(&question)?;
-            if json_mode {
-                print_json(&result)?;
+        Command::Ask { question, vaults } => {
+            let result = if vaults.is_empty() {
+                open_service(cli.vault)?.vault_ask(&question)?
             } else {
-                println!("{}", result.answer_markdown);
-                if !result.gaps.is_empty() {
-                    println!("\nGaps:");
-                    for gap in &result.gaps {
-                        println!("- {gap}");
-                    }
-                }
-                if let Some(error) = &result.error {
-                    println!("\nError: {error}");
-                }
-                println!(
-                    "\nTrace: queries={:?} read_nodes={} used_nodes={}",
-                    result.trace.search_queries,
-                    result.trace.read_nodes.len(),
-                    result.trace.used_nodes.len()
-                );
-            }
+                let registry = Registry::load_default()
+                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                ks_core::pipeline::vault_ask_registry(&question, &registry, &vaults)?
+            };
+            print_ask_result(&result, json_mode)?;
         }
         Command::Map { topic } => {
             let service = open_service(cli.vault)?;
@@ -474,6 +497,52 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
         Command::Mcp { read_only } => {
             mcp::run(cli.vault, read_only)?;
         }
+        Command::Agent(args) => match args.action {
+            AgentAction::Watch {
+                dir,
+                interval_ms,
+                debounce_ms,
+                backoff_base_ms,
+                backoff_max_ms,
+            } => {
+                let service = open_service(cli.vault)?;
+                let root = service.vault().root().to_path_buf();
+                let cancel = ks_core::llm::CancelFlag::default();
+                install_sigint_handler(cancel.clone())?;
+                let options = ks_core::agent::WatchOptions {
+                    watch_dir: dir,
+                    interval_ms,
+                    debounce_ms,
+                    backoff_base_ms,
+                    backoff_max_ms,
+                    ..ks_core::agent::WatchOptions::default()
+                };
+                if !json_mode {
+                    eprintln!(
+                        "watching {} with interval={}ms debounce={}ms (Ctrl-C to stop)",
+                        root.display(),
+                        interval_ms,
+                        debounce_ms
+                    );
+                }
+                let report = ks_core::agent::run_agent(&service, &options, cancel)
+                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                if json_mode {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "agent stopped: ingested={} batches={} commits={} rate_limit_retries={} health_checks={} maps_rebuilt={} stale_nodes={}",
+                        report.sources_ingested,
+                        report.batches_compiled,
+                        report.commits,
+                        report.rate_limit_retries,
+                        report.health_checks,
+                        report.maps_rebuilt,
+                        report.stale_nodes
+                    );
+                }
+            }
+        },
         Command::Vaults(args) => {
             let registry_path = Registry::default_path();
             let mut registry = Registry::load(&registry_path)
@@ -556,6 +625,86 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
         }
     }
     Ok(())
+}
+
+fn print_ask_result(
+    result: &ks_core::pipeline::AskResult,
+    json_mode: bool,
+) -> Result<(), PipelineError> {
+    if json_mode {
+        print_json(result)?;
+    } else {
+        println!("{}", result.answer_markdown);
+        if !result.citations.is_empty() {
+            println!("\nCitations:");
+            for citation in &result.citations {
+                println!(
+                    "- [{}] {} ({})",
+                    citation.vault_id, citation.node_id, citation.title
+                );
+            }
+        }
+        if !result.gaps.is_empty() {
+            println!("\nGaps:");
+            for gap in &result.gaps {
+                println!("- {gap}");
+            }
+        }
+        if let Some(error) = &result.error {
+            println!("\nError: {error}");
+        }
+        println!(
+            "\nTrace: queries={:?} read_nodes={} used_nodes={}",
+            result.trace.search_queries,
+            result.trace.read_nodes.len(),
+            result.trace.used_nodes.len()
+        );
+    }
+    Ok(())
+}
+
+fn install_sigint_handler(cancel: ks_core::llm::CancelFlag) -> Result<(), PipelineError> {
+    use std::sync::mpsc;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            let _ = ready_tx.send(false);
+            return;
+        };
+        runtime.block_on(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                match signal(SignalKind::interrupt()) {
+                    Ok(mut stream) => {
+                        let _ = ready_tx.send(true);
+                        if stream.recv().await.is_some() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = ready_tx.send(false);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = ready_tx.send(true);
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    });
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(PipelineError::InvalidArgument(
+            "failed to install SIGINT handler".to_owned(),
+        )),
+    }
 }
 
 fn derive_vault_id(path: &std::path::Path) -> String {

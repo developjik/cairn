@@ -3,6 +3,7 @@
 //! 도메인 타입, Vault 스토리지, 검색 인덱스, 커밋 게이트, LLM 어댑터는
 //! 이후 PR에서 이 크레이트에 추가된다. 전체 구조는 `docs/architecture.md`를 따른다.
 
+pub mod agent;
 pub mod domain;
 pub mod gate;
 pub mod git;
@@ -13,6 +14,10 @@ pub mod pipeline;
 pub mod registry;
 pub mod vault;
 
+pub use agent::{
+    AgentError, AgentHealth, AgentLock, AgentReport, Backoff, HealthStatus, NodeHealth,
+    WatchOptions, check_health, run_agent,
+};
 pub use domain::{
     CitationAnchor, Confidence, ConflictId, ConflictRecord, Edge, EdgeRel, ExcerptHash,
     KnowledgeNode, NodeId, NodeKind, NodeStatus, PatchOp, SourceId, SourceRecord, TopicSlug,
@@ -30,9 +35,10 @@ pub use map_gen::{
     MapBuild, MapError, MapReport, approx_tokens, build_maps, rebuild_maps, validate_maps,
 };
 pub use pipeline::{
-    AskResult, BatchOutcome, BatchStatus, CompileResult, ConflictResolutionChoice, ConflictState,
-    ConflictView, ConflictsReport, IngestInput, LintReport, MapView, PipelineError, QueueEntry,
-    QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice, StatusReport, VaultService,
+    AskCitation, AskResult, BatchOutcome, BatchStatus, CompileResult, ConflictResolutionChoice,
+    ConflictState, ConflictView, ConflictsReport, IngestInput, LintReport, MapView, PipelineError,
+    QueueEntry, QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice, StatusReport,
+    VaultService, vault_ask_multi, vault_ask_registry,
 };
 pub use registry::{
     CONFIG_DIR_ENV, REGISTRY_FILE, Registry, RegistryError, VaultEntry, VaultPermission,

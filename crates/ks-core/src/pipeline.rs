@@ -5,8 +5,8 @@
 //! refresh, Git commits, and the three-stage vectorless ask flow.
 
 use crate::domain::{
-    ConflictId, ConflictRecord, NodeId, NodeStatus, PatchOp, SourceId, SourceRecord, TopicSlug,
-    VaultPatch,
+    ConflictId, ConflictRecord, KnowledgeNode, NodeId, NodeStatus, PatchOp, SourceId, SourceRecord,
+    TopicSlug, VaultPatch,
 };
 use crate::gate::{self, GateError};
 use crate::git::{self, CommitBatch, GitError};
@@ -16,7 +16,9 @@ use crate::llm::{
     PiProvider, extract_json,
 };
 use crate::map_gen::{self, MapError, approx_tokens, build_maps};
+use crate::registry::Registry;
 use crate::vault::{Vault, VaultError, atomic_write};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +27,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_BATCH_SOURCES: usize = 3;
@@ -147,7 +150,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn today_ymd() -> String {
+pub(crate) fn today_ymd() -> String {
     let days = (now_unix() / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
@@ -337,6 +340,15 @@ pub struct RetrieveTrace {
     pub answer_ai_used: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskCitation {
+    pub vault_id: String,
+    pub node_id: NodeId,
+    pub title: String,
+    #[serde(default)]
+    pub source_ids: Vec<SourceId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AskResult {
     pub question: String,
@@ -345,6 +357,10 @@ pub struct AskResult {
     pub gaps: Vec<String>,
     pub trace: RetrieveTrace,
     pub error: Option<String>,
+    #[serde(default)]
+    pub vault_ids: Vec<String>,
+    #[serde(default)]
+    pub citations: Vec<AskCitation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -675,6 +691,13 @@ impl VaultService {
     // ---------------------------------------------------------------------
 
     pub fn vault_compile(&self) -> Result<CompileResult, PipelineError> {
+        self.vault_compile_with_cancel(CancelFlag::default())
+    }
+
+    pub fn vault_compile_with_cancel(
+        &self,
+        cancel: CancelFlag,
+    ) -> Result<CompileResult, PipelineError> {
         let mut queue = self.load_queue()?;
         let existing_nodes = self.vault.read_nodes()?;
         let cited: BTreeSet<SourceId> = existing_nodes
@@ -716,7 +739,7 @@ impl VaultService {
             let request = build_compile_request(&records, &texts, &context);
             let call = self
                 .provider
-                .complete(self.model(), request, CancelFlag::default());
+                .complete(self.model(), request, cancel.clone());
 
             let raw = match call {
                 Ok(raw) => raw,
@@ -873,6 +896,8 @@ impl VaultService {
                 "question is empty".to_owned(),
             ));
         }
+        let vault_id = self.vault.config().vault_id.clone();
+        let vault_ids = vec![vault_id.clone()];
         let mut index = SearchIndex::open(self.vault.root())?;
         index.sync(&self.vault)?;
 
@@ -988,10 +1013,12 @@ impl VaultService {
                 gaps: vec![question.to_owned()],
                 trace,
                 error: None,
+                vault_ids,
+                citations: Vec::new(),
             });
         }
 
-        let evidence = collect_source_evidence(&self.vault, &read_nodes_vec);
+        let evidence = collect_source_evidence(&self.vault, &vault_id, &read_nodes_vec);
         let answer_request = build_answer_request(question, &read_nodes_vec, &evidence);
         let model_result =
             self.provider
@@ -1001,6 +1028,7 @@ impl VaultService {
                 Ok(answer) => {
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
+                    let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
                     Ok(AskResult {
                         question: question.to_owned(),
                         answer_markdown: answer.answer_markdown,
@@ -1008,11 +1036,15 @@ impl VaultService {
                         gaps: answer.gaps,
                         trace,
                         error: None,
+                        vault_ids,
+                        citations,
                     })
                 }
                 Err(message) => Ok(evidence_fallback(
                     question,
                     &read_nodes_vec,
+                    &vault_id,
+                    &vault_ids,
                     trace,
                     Some(message),
                 )),
@@ -1020,6 +1052,8 @@ impl VaultService {
             Err(error) => Ok(evidence_fallback(
                 question,
                 &read_nodes_vec,
+                &vault_id,
+                &vault_ids,
                 trace,
                 Some(error.to_string()),
             )),
@@ -1622,6 +1656,7 @@ fn build_route_request(
 }
 
 struct SourceEvidence {
+    vault_id: String,
     source_id: SourceId,
     anchor: String,
     excerpt: String,
@@ -1629,6 +1664,7 @@ struct SourceEvidence {
 
 fn collect_source_evidence(
     vault: &Vault,
+    vault_id: &str,
     nodes: &[crate::domain::KnowledgeNode],
 ) -> Vec<SourceEvidence> {
     let mut seen = BTreeSet::new();
@@ -1646,6 +1682,7 @@ fn collect_source_evidence(
                 continue;
             };
             evidence.push(SourceEvidence {
+                vault_id: vault_id.to_owned(),
                 source_id: citation.source_id.clone(),
                 anchor: citation.anchor.clone(),
                 excerpt,
@@ -1718,6 +1755,8 @@ fn build_answer_request(
 fn evidence_fallback(
     question: &str,
     nodes: &[crate::domain::KnowledgeNode],
+    vault_id: &str,
+    vault_ids: &[String],
     mut trace: RetrieveTrace,
     error: Option<String>,
 ) -> AskResult {
@@ -1734,6 +1773,7 @@ fn evidence_fallback(
         used_nodes.push(node.id.clone());
     }
     trace.used_nodes = used_nodes.clone();
+    let citations = citations_for(vault_id, nodes, &used_nodes);
     AskResult {
         question: question.to_owned(),
         answer_markdown: lines.join("\n"),
@@ -1743,7 +1783,31 @@ fn evidence_fallback(
         ],
         trace,
         error,
+        vault_ids: vault_ids.to_vec(),
+        citations,
     }
+}
+
+fn citations_for(vault_id: &str, nodes: &[KnowledgeNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
+    let mut citations = Vec::new();
+    for node_id in used_ids {
+        let Some(node) = nodes.iter().find(|node| &node.id == node_id) else {
+            continue;
+        };
+        let mut source_ids = Vec::new();
+        for citation in &node.citations {
+            if !source_ids.contains(&citation.source_id) {
+                source_ids.push(citation.source_id.clone());
+            }
+        }
+        citations.push(AskCitation {
+            vault_id: vault_id.to_owned(),
+            node_id: node.id.clone(),
+            title: node.title.clone(),
+            source_ids,
+        });
+    }
+    citations
 }
 
 const QUESTION_STOPWORDS: &[&str] = &[
@@ -2003,6 +2067,567 @@ fn git_status(root: &Path) -> GitStatus {
         head,
         dirty,
         status,
+    }
+}
+
+/// Read-only multi-vault question answering across an explicit list of vault
+/// services. Retrieval runs in parallel per vault and merged citations keep
+/// each node's source vault id. Nothing is written to any queried vault.
+pub fn vault_ask_multi(
+    question: &str,
+    targets: &[(String, &VaultService)],
+) -> Result<AskResult, PipelineError> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "question is empty".to_owned(),
+        ));
+    }
+    if targets.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "at least one vault id is required".to_owned(),
+        ));
+    }
+
+    let retrieved = thread::scope(|scope| -> Result<Vec<TargetRetrieval>, PipelineError> {
+        let mut handles = Vec::with_capacity(targets.len());
+        for (vault_id, service) in targets {
+            let vault_id = vault_id.clone();
+            handles.push((
+                vault_id.clone(),
+                scope.spawn(move || retrieve_vault_readonly(&vault_id, service, question)),
+            ));
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for (vault_id, handle) in handles {
+            match handle.join() {
+                Ok(result) => results.push(result?),
+                Err(_) => {
+                    return Err(PipelineError::InvalidArgument(format!(
+                        "vault retrieval worker for {vault_id} panicked"
+                    )));
+                }
+            }
+        }
+        Ok(results)
+    })?;
+
+    let max_read = targets[0].1.vault.config().budgets.ask_max_read_nodes;
+    let mut vault_ids = Vec::new();
+    let mut trace = RetrieveTrace::default();
+    let mut merged: Vec<RetrievedNode> = Vec::new();
+    for retrieval in retrieved {
+        vault_ids.push(retrieval.vault_id);
+        trace.root_map_read |= retrieval.trace.root_map_read;
+        for topic in retrieval.trace.topics {
+            if !trace.topics.contains(&topic) {
+                trace.topics.push(topic);
+            }
+        }
+        for query in retrieval.trace.search_queries {
+            if !trace.search_queries.contains(&query) {
+                trace.search_queries.push(query);
+            }
+        }
+        for node_id in retrieval.trace.candidate_nodes {
+            if !trace.candidate_nodes.contains(&node_id) {
+                trace.candidate_nodes.push(node_id);
+            }
+        }
+        merged.extend(retrieval.nodes);
+    }
+    merged.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.vault_id.cmp(&right.vault_id))
+            .then_with(|| left.node.id.cmp(&right.node.id))
+    });
+    merged.truncate(max_read);
+    trace.read_nodes = merged.iter().map(|item| item.node.id.clone()).collect();
+
+    if merged.is_empty() {
+        return Ok(AskResult {
+            question: question.to_owned(),
+            answer_markdown: "저장소에서 질문에 대한 근거를 찾지 못했습니다.".to_owned(),
+            used_nodes: Vec::new(),
+            gaps: vec![question.to_owned()],
+            trace,
+            error: None,
+            vault_ids,
+            citations: Vec::new(),
+        });
+    }
+
+    let mut vault_lookup: BTreeMap<&str, &Vault> = BTreeMap::new();
+    for (vault_id, service) in targets {
+        vault_lookup.insert(vault_id.as_str(), &service.vault);
+    }
+    let mut evidence = Vec::new();
+    for item in &merged {
+        if let Some(vault) = vault_lookup.get(item.vault_id.as_str()) {
+            evidence.extend(collect_source_evidence(
+                vault,
+                &item.vault_id,
+                std::slice::from_ref(&item.node),
+            ));
+        }
+    }
+
+    let primary = targets[0].1;
+    let read_ids: Vec<NodeId> = merged.iter().map(|item| item.node.id.clone()).collect();
+    let answer_request = build_multi_answer_request(question, &merged, &evidence);
+    let model_result =
+        primary
+            .provider
+            .complete(primary.model(), answer_request, CancelFlag::default());
+    match model_result {
+        Ok(raw) => match parse_llm_answer(&raw, &read_ids) {
+            Ok(answer) => {
+                trace.answer_ai_used = true;
+                trace.used_nodes = answer.used_nodes.clone();
+                let citations = multi_citations_for(&merged, &answer.used_nodes);
+                Ok(AskResult {
+                    question: question.to_owned(),
+                    answer_markdown: answer.answer_markdown,
+                    used_nodes: answer.used_nodes,
+                    gaps: answer.gaps,
+                    trace,
+                    error: None,
+                    vault_ids,
+                    citations,
+                })
+            }
+            Err(message) => Ok(multi_evidence_fallback(
+                question,
+                &merged,
+                &vault_ids,
+                trace,
+                Some(message),
+            )),
+        },
+        Err(error) => Ok(multi_evidence_fallback(
+            question,
+            &merged,
+            &vault_ids,
+            trace,
+            Some(error.to_string()),
+        )),
+    }
+}
+
+/// Resolve vault ids against a registry and answer across them read-only.
+pub fn vault_ask_registry(
+    question: &str,
+    registry: &Registry,
+    vault_ids: &[String],
+) -> Result<AskResult, PipelineError> {
+    if vault_ids.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "at least one vault id is required".to_owned(),
+        ));
+    }
+    let mut names = Vec::with_capacity(vault_ids.len());
+    let mut services = Vec::with_capacity(vault_ids.len());
+    for selector in vault_ids {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            continue;
+        }
+        let entry = registry
+            .resolve(selector)
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let service = VaultService::open(&entry.path)?;
+        names.push(entry.id.clone());
+        services.push(service);
+    }
+    if services.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "no valid vault ids were provided".to_owned(),
+        ));
+    }
+    let targets: Vec<(String, &VaultService)> = names.into_iter().zip(services.iter()).collect();
+    vault_ask_multi(question, &targets)
+}
+
+struct TargetRetrieval {
+    vault_id: String,
+    nodes: Vec<RetrievedNode>,
+    trace: RetrieveTrace,
+}
+
+struct RetrievedNode {
+    vault_id: String,
+    score: f64,
+    node: KnowledgeNode,
+}
+
+fn retrieve_vault_readonly(
+    vault_id: &str,
+    service: &VaultService,
+    question: &str,
+) -> Result<TargetRetrieval, PipelineError> {
+    let vault = &service.vault;
+    let root_map_path = vault.maps_dir().join("MAP.md");
+    let root_map = fs::read_to_string(&root_map_path).ok();
+    let map_topics = parse_map_topics(root_map.as_deref());
+    let mut trace = RetrieveTrace {
+        root_map_read: root_map.is_some(),
+        topics: map_topics,
+        ..RetrieveTrace::default()
+    };
+    let (hits, search_queries) = readonly_question_search(vault, question, ASK_CANDIDATE_LIMIT)?;
+    trace.search_queries = search_queries;
+    let mut candidate_ids = Vec::new();
+    for hit in &hits {
+        if !candidate_ids.contains(&hit.node_id) {
+            candidate_ids.push(hit.node_id.clone());
+        }
+    }
+    trace.candidate_nodes = candidate_ids.clone();
+
+    let max_read = vault.config().budgets.ask_max_read_nodes;
+    let mut nodes = Vec::new();
+    for node_id in &candidate_ids {
+        if nodes.len() >= max_read {
+            break;
+        }
+        let Ok(node) = vault.read_node(node_id) else {
+            continue;
+        };
+        if matches!(
+            node.status,
+            NodeStatus::Superseded { .. } | NodeStatus::Archived
+        ) {
+            continue;
+        }
+        let score = hits
+            .iter()
+            .find(|hit| &hit.node_id == node_id)
+            .map(|hit| hit.score)
+            .unwrap_or(0.0);
+        nodes.push(RetrievedNode {
+            vault_id: vault_id.to_owned(),
+            score,
+            node,
+        });
+    }
+    trace.read_nodes = nodes.iter().map(|item| item.node.id.clone()).collect();
+    Ok(TargetRetrieval {
+        vault_id: vault_id.to_owned(),
+        nodes,
+        trace,
+    })
+}
+
+fn readonly_question_search(
+    vault: &Vault,
+    question: &str,
+    limit: usize,
+) -> Result<(Vec<SearchHit>, Vec<String>), PipelineError> {
+    let mut queries = vec![question.to_owned()];
+    let mut hits = readonly_search(vault, question, limit)?;
+    if hits.is_empty() {
+        let mut merged: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+        for token in question.split(|ch: char| !ch.is_alphanumeric()) {
+            let lowered = token.to_lowercase();
+            if lowered.chars().count() < 2 || QUESTION_STOPWORDS.contains(&lowered.as_str()) {
+                continue;
+            }
+            let found = readonly_search(vault, &lowered, limit)?;
+            if found.is_empty() {
+                continue;
+            }
+            queries.push(lowered);
+            for hit in found {
+                match merged.get(&hit.node_id) {
+                    Some(existing) if existing.score >= hit.score => {}
+                    _ => {
+                        merged.insert(hit.node_id.clone(), hit);
+                    }
+                }
+            }
+        }
+        hits = merged.into_values().collect();
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+        hits.truncate(limit);
+    }
+    Ok((hits, queries))
+}
+
+fn readonly_search(
+    vault: &Vault,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tokens: Vec<String> = trimmed
+        .split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needle_full = trimmed.to_lowercase();
+    let mut hits: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+
+    let db_path = index::index_db_path(vault.root());
+    if db_path.is_file()
+        && let Ok(index_hits) = readonly_index_search(&db_path, &tokens, &needle_full)
+    {
+        for hit in index_hits {
+            hits.insert(hit.node_id.clone(), hit);
+        }
+    }
+    if hits.is_empty() {
+        let nodes = vault.read_nodes()?;
+        for node in nodes.values() {
+            if matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            ) {
+                continue;
+            }
+            let topics = node
+                .topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let haystack = format!(
+                "{} {} {} {} {}",
+                node.title,
+                node.summary,
+                node.body,
+                topics,
+                node.entities.join(" ")
+            )
+            .to_lowercase();
+            let score = score_text(&haystack, &tokens, &needle_full);
+            if score > 0.0 {
+                hits.insert(
+                    node.id.clone(),
+                    SearchHit {
+                        node_id: node.id.clone(),
+                        title: node.title.clone(),
+                        summary: node.summary.clone(),
+                        score,
+                        expanded: false,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<SearchHit> = hits.into_values().collect();
+    list.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.node_id.cmp(&right.node_id))
+    });
+    list.truncate(limit);
+    Ok(list)
+}
+
+fn readonly_index_search(
+    db_path: &Path,
+    tokens: &[String],
+    needle_full: &str,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let mut statement = conn
+        .prepare("SELECT node_id, title, summary, entities, body FROM nodes_fts_word")
+        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let (node_id, title, summary, entities, body) =
+            row.map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+        let haystack = format!("{title} {summary} {entities} {body}").to_lowercase();
+        let score = score_text(&haystack, tokens, needle_full);
+        if score <= 0.0 {
+            continue;
+        }
+        let node_id = NodeId::parse(&node_id)
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        hits.push(SearchHit {
+            node_id,
+            title,
+            summary,
+            score,
+            expanded: false,
+        });
+    }
+    Ok(hits)
+}
+
+fn score_text(haystack: &str, tokens: &[String], needle_full: &str) -> f64 {
+    let mut score = 0.0;
+    if !needle_full.is_empty() && haystack.contains(needle_full) {
+        score += 3.0;
+    }
+    for token in tokens {
+        let count = haystack.matches(token.as_str()).count();
+        if count > 0 {
+            score += count.min(5) as f64;
+        }
+    }
+    if score > 0.0 { score } else { 0.0 }
+}
+
+fn build_multi_answer_request(
+    question: &str,
+    nodes: &[RetrievedNode],
+    evidence: &[SourceEvidence],
+) -> LlmRequest {
+    let mut user = String::new();
+    user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
+    user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
+    user.push_str(
+        "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
+    );
+    user.push_str(
+        "Nodes come from multiple vaults; keep their vault_id attribution in the answer.\n",
+    );
+    user.push_str("Put items you cannot verify from the provided evidence in gaps.\n\n");
+    user.push_str(&format!("Question: {question}\n\n"));
+    user.push_str("Nodes:\n");
+    for (index, item) in nodes.iter().enumerate() {
+        let node = &item.node;
+        user.push_str(&format!(
+            "<node id=\"{}\" vault=\"{}\" index=\"{}\" kind=\"{:?}\" title=\"{}\">\n",
+            node.id,
+            item.vault_id,
+            index + 1,
+            node.kind,
+            node.title.replace('"', "'")
+        ));
+        user.push_str(&format!("Vault: {}\n", item.vault_id));
+        user.push_str(&format!("Summary: {}\n", node.summary));
+        user.push_str(&format!(
+            "Topics: {}\n",
+            node.topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        user.push_str(&format!("Body:\n{}\n", node.body));
+        user.push_str("</node>\n\n");
+    }
+    if !evidence.is_empty() {
+        user.push_str("Source excerpts:\n");
+        for item in evidence {
+            user.push_str(&format!(
+                "- vault={} source={} anchor={}\n{}\n\n",
+                item.vault_id, item.source_id, item.anchor, item.excerpt
+            ));
+        }
+    }
+    LlmRequest {
+        system_prompt: "You answer strictly from retrieved multi-vault evidence and cite node badges with their vault id. Never hallucinate.".to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["answer_markdown", "used_nodes", "gaps", "trace"],
+            "properties": {
+                "answer_markdown": {"type": "string"},
+                "used_nodes": {"type": "array", "items": {"type": "string"}},
+                "gaps": {"type": "array", "items": {"type": "string"}},
+                "trace": {"type": "object"}
+            }
+        })),
+        timeout: LLM_TIMEOUT,
+    }
+}
+
+fn multi_citations_for(nodes: &[RetrievedNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
+    let mut citations = Vec::new();
+    for node_id in used_ids {
+        let Some(item) = nodes.iter().find(|item| &item.node.id == node_id) else {
+            continue;
+        };
+        let mut source_ids = Vec::new();
+        for citation in &item.node.citations {
+            if !source_ids.contains(&citation.source_id) {
+                source_ids.push(citation.source_id.clone());
+            }
+        }
+        citations.push(AskCitation {
+            vault_id: item.vault_id.clone(),
+            node_id: item.node.id.clone(),
+            title: item.node.title.clone(),
+            source_ids,
+        });
+    }
+    citations
+}
+
+fn multi_evidence_fallback(
+    question: &str,
+    nodes: &[RetrievedNode],
+    vault_ids: &[String],
+    mut trace: RetrieveTrace,
+    error: Option<String>,
+) -> AskResult {
+    let mut lines = Vec::new();
+    let mut used_nodes = Vec::new();
+    for (index, item) in nodes.iter().enumerate() {
+        lines.push(format!(
+            "- [{}:{}] ({}) {} - {}",
+            index + 1,
+            item.node.id,
+            item.vault_id,
+            item.node.title,
+            item.node.summary
+        ));
+        used_nodes.push(item.node.id.clone());
+    }
+    trace.used_nodes = used_nodes.clone();
+    let citations = multi_citations_for(nodes, &used_nodes);
+    AskResult {
+        question: question.to_owned(),
+        answer_markdown: lines.join("\n"),
+        used_nodes,
+        gaps: vec![
+            "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
+        ],
+        trace,
+        error,
+        vault_ids: vault_ids.to_vec(),
+        citations,
     }
 }
 
