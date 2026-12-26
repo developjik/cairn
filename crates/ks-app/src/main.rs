@@ -1,22 +1,450 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ks_core::pipeline::{IngestInput, PipelineError, VaultService};
+use serde::Serialize;
+use serde_json::json;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[derive(Parser)]
+#[command(
+    name = "ks",
+    version,
+    about = "Knowledge Studio vectorless knowledge management CLI"
+)]
+struct Cli {
+    /// Vault directory (defaults to KS_VAULT or current directory)
+    #[arg(long, global = true)]
+    vault: Option<PathBuf>,
+    /// Print stable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize a new vault directory and local Git repository
+    Init { dir: PathBuf },
+    /// Ingest a file path, http(s) URL, or "-" for stdin
+    Add {
+        source: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Compile pending sources into VaultPatch batches
+    Compile,
+    /// Deterministic FTS5 index search
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Ask a question with three-stage vectorless retrieval
+    Ask { question: String },
+    /// Show the root map or one topic map
+    Map { topic: Option<String> },
+    /// Return a source excerpt with citation hash verification
+    Source { id: String, anchor: String },
+    /// List or resolve conflicts
+    Conflicts(ConflictsArgs),
+    /// Report vault health issues
+    Lint,
+    /// Print vault counts, queue, stale nodes, and git status
+    Status,
+    /// Sync with the configured Git remote
+    Sync,
+}
+
+#[derive(Args)]
+struct ConflictsArgs {
+    #[command(subcommand)]
+    action: Option<ConflictsAction>,
+}
+
+#[derive(Subcommand)]
+enum ConflictsAction {
+    /// List open and resolved conflicts
+    List,
+    /// Resolve one conflict
+    Resolve {
+        id: String,
+        #[arg(value_enum)]
+        choice: ChoiceArg,
+        #[arg(long)]
+        condition: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ChoiceArg {
+    AdoptA,
+    AdoptB,
+    Coexist,
+}
+
+impl From<ChoiceArg> for ks_core::pipeline::ConflictResolutionChoice {
+    fn from(value: ChoiceArg) -> Self {
+        match value {
+            ChoiceArg::AdoptA => Self::AdoptA,
+            ChoiceArg::AdoptB => Self::AdoptB,
+            ChoiceArg::Coexist => Self::Coexist,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct IngestOutput<'a> {
+    source: &'a ks_core::SourceRecord,
+    queued: bool,
+}
+
+#[derive(Serialize)]
+struct SearchOutput<'a> {
+    query: &'a str,
+    hits: &'a [ks_core::SearchHit],
+}
+
+#[derive(Serialize)]
+struct InitOutput<'a> {
+    initialized: bool,
+    vault: String,
+    name: &'a str,
+    llm_adapter: &'a str,
+}
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--version" | "-V") => {
-            println!("ks {VERSION}");
-            ExitCode::SUCCESS
-        }
-        Some(other) => {
-            eprintln!("알 수 없는 인자: {other}");
-            eprintln!("사용법: ks --version");
-            ExitCode::FAILURE
-        }
-        None => {
-            eprintln!("사용법: ks --version");
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if json_mode {
+                println!("{}", json!({"error": error.to_string()}));
+            } else {
+                eprintln!("error: {error}");
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+fn vault_path(cli_vault: Option<PathBuf>) -> PathBuf {
+    cli_vault
+        .or_else(|| std::env::var_os("KS_VAULT").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn open_service(cli_vault: Option<PathBuf>) -> Result<VaultService, PipelineError> {
+    VaultService::open(vault_path(cli_vault))
+}
+
+fn run(cli: Cli) -> Result<(), PipelineError> {
+    let json_mode = cli.json;
+    match cli.command {
+        Command::Init { dir } => {
+            let name = dir
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("knowledge-vault")
+                .to_owned();
+            let service = VaultService::init(&dir, &name)?;
+            if json_mode {
+                print_json(&InitOutput {
+                    initialized: true,
+                    vault: service.vault().root().display().to_string(),
+                    name: &name,
+                    llm_adapter: service.provider_id(),
+                })?;
+            } else {
+                println!(
+                    "initialized vault at {} ({}) using {} adapter",
+                    service.vault().root().display(),
+                    name,
+                    service.provider_id()
+                );
+            }
+        }
+        Command::Add { source, name } => {
+            let service = open_service(cli.vault)?;
+            let input = if source == "-" {
+                let mut text = String::new();
+                io::stdin().read_to_string(&mut text).map_err(|error| {
+                    PipelineError::InvalidArgument(format!("stdin read failed: {error}"))
+                })?;
+                IngestInput::Text {
+                    name: name.unwrap_or_else(|| "stdin.txt".to_owned()),
+                    text,
+                }
+            } else if source.starts_with("http://") || source.starts_with("https://") {
+                IngestInput::Url(source)
+            } else {
+                IngestInput::File(PathBuf::from(source))
+            };
+            let record = service.vault_ingest(&input)?;
+            let queued = service.is_pending(&record.id)?;
+            if json_mode {
+                print_json(&IngestOutput {
+                    source: &record,
+                    queued,
+                })?;
+            } else {
+                println!(
+                    "ingested {} ({}) bytes={} extracted={} {}",
+                    record.id,
+                    record.original_name,
+                    record.byte_len,
+                    record.extracted_len,
+                    if queued { "queued" } else { "not queued" }
+                );
+            }
+        }
+        Command::Compile => {
+            let service = open_service(cli.vault)?;
+            let result = service.vault_compile()?;
+            if json_mode {
+                print_json(&result)?;
+            } else {
+                if result.batches.is_empty() {
+                    println!("compile queue is empty");
+                }
+                for batch in &result.batches {
+                    match batch.status {
+                        ks_core::pipeline::BatchStatus::Committed => {
+                            println!(
+                                "batch {}: {} source(s) compiled, commit {}",
+                                batch.batch_index,
+                                batch.source_ids.len(),
+                                batch.commit.as_deref().unwrap_or("-")
+                            );
+                        }
+                        ks_core::pipeline::BatchStatus::RateLimited => {
+                            println!(
+                                "batch {}: rate limited ({})",
+                                batch.batch_index,
+                                batch.error.as_deref().unwrap_or("no detail")
+                            );
+                        }
+                        ks_core::pipeline::BatchStatus::Failed => {
+                            println!(
+                                "batch {}: failed ({})",
+                                batch.batch_index,
+                                batch.error.as_deref().unwrap_or("no detail")
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "compiled {} source(s), {} still pending",
+                    result.compiled_sources.len(),
+                    result.remaining_pending
+                );
+            }
+        }
+        Command::Search { query, limit } => {
+            let service = open_service(cli.vault)?;
+            let hits = service.vault_search(&query, limit)?;
+            if json_mode {
+                print_json(&SearchOutput {
+                    query: &query,
+                    hits: &hits,
+                })?;
+            } else if hits.is_empty() {
+                println!("no matches for {query:?}");
+            } else {
+                for hit in &hits {
+                    println!(
+                        "{:.4} {} {} - {}",
+                        hit.score, hit.node_id, hit.title, hit.summary
+                    );
+                }
+            }
+        }
+        Command::Ask { question } => {
+            let service = open_service(cli.vault)?;
+            let result = service.vault_ask(&question)?;
+            if json_mode {
+                print_json(&result)?;
+            } else {
+                println!("{}", result.answer_markdown);
+                if !result.gaps.is_empty() {
+                    println!("\nGaps:");
+                    for gap in &result.gaps {
+                        println!("- {gap}");
+                    }
+                }
+                if let Some(error) = &result.error {
+                    println!("\nError: {error}");
+                }
+                println!(
+                    "\nTrace: queries={:?} read_nodes={} used_nodes={}",
+                    result.trace.search_queries,
+                    result.trace.read_nodes.len(),
+                    result.trace.used_nodes.len()
+                );
+            }
+        }
+        Command::Map { topic } => {
+            let service = open_service(cli.vault)?;
+            let view = service.vault_map(topic.as_deref())?;
+            if json_mode {
+                print_json(&view)?;
+            } else if let Some(content) = &view.topic_content {
+                print!("{content}");
+            } else {
+                print!("{}", view.root);
+            }
+        }
+        Command::Source { id, anchor } => {
+            let service = open_service(cli.vault)?;
+            let slice = service.vault_source_slice(&id, &anchor)?;
+            if json_mode {
+                print_json(&slice)?;
+            } else {
+                println!("{}", slice.excerpt);
+                println!(
+                    "\nsource={} anchor={} hash={} citation_match={:?}",
+                    slice.source_id, slice.anchor, slice.excerpt_hash, slice.matches_citations
+                );
+            }
+        }
+        Command::Conflicts(args) => {
+            let service = open_service(cli.vault)?;
+            match args.action {
+                None | Some(ConflictsAction::List) => {
+                    let report = service.vault_conflicts()?;
+                    if json_mode {
+                        print_json(&report)?;
+                    } else if report.total == 0 {
+                        println!("no conflicts");
+                    } else {
+                        println!("open: {}", report.open.len());
+                        for view in &report.open {
+                            println!(
+                                "  {} topic={} A={} B={} reason={}",
+                                view.conflict.id,
+                                view.conflict.topic,
+                                view.conflict.claim_a,
+                                view.conflict.claim_b,
+                                view.conflict.reason
+                            );
+                        }
+                        println!("resolved: {}", report.resolved.len());
+                        for view in &report.resolved {
+                            let choice = view
+                                .resolution
+                                .as_ref()
+                                .map(|resolution| format!("{:?}", resolution.choice))
+                                .unwrap_or_else(|| "resolved".to_owned());
+                            println!(
+                                "  {} topic={} ({choice})",
+                                view.conflict.id, view.conflict.topic
+                            );
+                        }
+                    }
+                }
+                Some(ConflictsAction::Resolve {
+                    id,
+                    choice,
+                    condition,
+                }) => {
+                    let result =
+                        service.resolve_conflict_with_condition(&id, choice.into(), condition)?;
+                    if json_mode {
+                        print_json(&result)?;
+                    } else {
+                        println!(
+                            "resolved conflict {} via {:?}",
+                            result.conflict.conflict.id,
+                            result.conflict.resolution.as_ref().map(|r| r.choice)
+                        );
+                        println!("commit: {}", result.commit.as_deref().unwrap_or("-"));
+                    }
+                }
+            }
+        }
+        Command::Lint => {
+            let service = open_service(cli.vault)?;
+            let report = service.vault_lint()?;
+            if json_mode {
+                print_json(&report)?;
+            } else {
+                print_status_summary(&report.status);
+                if report.issues.is_empty() {
+                    println!("lint: ok");
+                } else {
+                    println!("lint: {} issue(s)", report.issues.len());
+                    for issue in &report.issues {
+                        println!("- {issue}");
+                    }
+                }
+            }
+        }
+        Command::Status => {
+            let service = open_service(cli.vault)?;
+            let report = service.vault_status()?;
+            if json_mode {
+                print_json(&report)?;
+            } else {
+                print_status_summary(&report);
+            }
+        }
+        Command::Sync => {
+            let service = open_service(cli.vault)?;
+            let report = service.vault_sync()?;
+            if json_mode {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "sync {:?}: remote={} branch={} pushed={} clean={}",
+                    report.outcome,
+                    report.remote,
+                    report.branch,
+                    report.pushed,
+                    report.worktree_clean
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_status_summary(status: &ks_core::pipeline::StatusReport) {
+    println!("vault: {} ({})", status.vault, status.name);
+    println!(
+        "nodes: {} total ({} active, {} conflicting, {} superseded, {} archived)",
+        status.node_count,
+        status.active_nodes,
+        status.conflicting_nodes,
+        status.superseded_nodes,
+        status.archived_nodes
+    );
+    println!(
+        "conflicts: {} open, {} resolved",
+        status.open_conflicts, status.resolved_conflicts
+    );
+    println!("pending queue: {}", status.pending_queue);
+    println!("stale nodes: {}", status.stale_nodes.len());
+    for stale in &status.stale_nodes {
+        println!(
+            "  {} expired {} - {}",
+            stale.node_id, stale.valid_until, stale.title
+        );
+    }
+    println!(
+        "git: repo={} branch={} dirty={} head={}",
+        status.git.is_repo,
+        status.git.branch.as_deref().unwrap_or("-"),
+        status.git.dirty,
+        status.git.head.as_deref().unwrap_or("-")
+    );
+    println!("llm: {} model={}", status.llm_adapter, status.llm_model);
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), PipelineError> {
+    let text = serde_json::to_string_pretty(value)?;
+    println!("{text}");
+    Ok(())
 }

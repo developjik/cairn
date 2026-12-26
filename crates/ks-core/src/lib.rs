@@ -9,6 +9,7 @@ pub mod git;
 pub mod index;
 pub mod llm;
 pub mod map_gen;
+pub mod pipeline;
 pub mod vault;
 
 pub use domain::{
@@ -26,6 +27,11 @@ pub use index::{
 };
 pub use map_gen::{
     MapBuild, MapError, MapReport, approx_tokens, build_maps, rebuild_maps, validate_maps,
+};
+pub use pipeline::{
+    AskResult, BatchOutcome, BatchStatus, CompileResult, ConflictResolutionChoice, ConflictState,
+    ConflictView, ConflictsReport, IngestInput, LintReport, MapView, PipelineError, QueueEntry,
+    QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice, StatusReport, VaultService,
 };
 pub use vault::{
     Budgets, GitConfig, LlmConfig, Vault, VaultConfig, VaultError, atomic_write,
