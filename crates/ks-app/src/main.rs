@@ -1,3 +1,5 @@
+mod server;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ks_core::pipeline::{IngestInput, PipelineError, VaultService};
 use serde::Serialize;
@@ -20,7 +22,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -55,6 +57,15 @@ enum Command {
     Status,
     /// Sync with the configured Git remote
     Sync,
+    /// Start the local HTTP/SSE server and open the 4-screen web UI
+    Ui {
+        /// Do not open the default browser automatically
+        #[arg(long)]
+        no_open: bool,
+        /// Loopback port to bind (0 picks a free port)
+        #[arg(long, default_value_t = 4317)]
+        port: u16,
+    },
 }
 
 #[derive(Args)]
@@ -142,7 +153,11 @@ fn open_service(cli_vault: Option<PathBuf>) -> Result<VaultService, PipelineErro
 
 fn run(cli: Cli) -> Result<(), PipelineError> {
     let json_mode = cli.json;
-    match cli.command {
+    let command = cli.command.unwrap_or(Command::Ui {
+        no_open: false,
+        port: 4317,
+    });
+    match command {
         Command::Init { dir } => {
             let name = dir
                 .file_name()
@@ -406,6 +421,21 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                     report.worktree_clean
                 );
             }
+        }
+        Command::Ui { no_open, port } => {
+            let root = vault_path(cli.vault);
+            let service = server::open_or_init_service(&root)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    PipelineError::InvalidArgument(format!(
+                        "failed to start async runtime: {error}"
+                    ))
+                })?;
+            runtime
+                .block_on(server::serve(service, port, !no_open))
+                .map_err(PipelineError::InvalidArgument)?;
         }
     }
     Ok(())
