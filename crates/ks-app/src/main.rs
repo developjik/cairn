@@ -1,7 +1,9 @@
+mod mcp;
 mod server;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ks_core::pipeline::{IngestInput, PipelineError, VaultService};
+use ks_core::registry::{Registry, VaultEntry, VaultPermission};
 use serde::Serialize;
 use serde_json::json;
 use std::io::{self, Read};
@@ -66,6 +68,38 @@ enum Command {
         #[arg(long, default_value_t = 4317)]
         port: u16,
     },
+    /// Run the stdio JSON-RPC 2.0 MCP server
+    Mcp {
+        /// Expose only read tools and reject write operations
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// List and manage registered vaults
+    Vaults(VaultsArgs),
+}
+
+#[derive(Args)]
+struct VaultsArgs {
+    #[command(subcommand)]
+    action: VaultsAction,
+}
+
+#[derive(Subcommand)]
+enum VaultsAction {
+    /// List registered vaults
+    List,
+    /// Register a vault directory
+    Register {
+        path: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Remove a registered vault by id or path
+    Remove { selector: String },
 }
 
 #[derive(Args)]
@@ -437,8 +471,113 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                 .block_on(server::serve(service, port, !no_open))
                 .map_err(PipelineError::InvalidArgument)?;
         }
+        Command::Mcp { read_only } => {
+            mcp::run(cli.vault, read_only)?;
+        }
+        Command::Vaults(args) => {
+            let registry_path = Registry::default_path();
+            let mut registry = Registry::load(&registry_path)
+                .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+            match args.action {
+                VaultsAction::List => {
+                    if json_mode {
+                        print_json(&registry)?;
+                    } else if registry.is_empty() {
+                        println!("no vaults registered ({})", registry_path.display());
+                    } else {
+                        for entry in registry.list() {
+                            println!(
+                                "{} {} {} {}",
+                                entry.id,
+                                entry.name,
+                                if entry.is_writable() {
+                                    "read-write"
+                                } else {
+                                    "read-only"
+                                },
+                                entry.path.display()
+                            );
+                        }
+                    }
+                }
+                VaultsAction::Register {
+                    path: vault_dir,
+                    id,
+                    name,
+                    read_only,
+                } => {
+                    let id = id.unwrap_or_else(|| derive_vault_id(&vault_dir));
+                    let permission = if read_only {
+                        VaultPermission::ReadOnly
+                    } else {
+                        VaultPermission::ReadWrite
+                    };
+                    let entry = VaultEntry::new(
+                        id.clone(),
+                        name.unwrap_or_else(|| id.clone()),
+                        vault_dir,
+                        permission,
+                    );
+                    registry
+                        .register(entry.clone())
+                        .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                    registry
+                        .save(&registry_path)
+                        .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                    if json_mode {
+                        print_json(&entry)?;
+                    } else {
+                        println!(
+                            "registered vault {} at {} ({})",
+                            entry.id,
+                            entry.path.display(),
+                            if entry.is_writable() {
+                                "read-write"
+                            } else {
+                                "read-only"
+                            }
+                        );
+                    }
+                }
+                VaultsAction::Remove { selector } => {
+                    let removed = registry
+                        .remove(&selector)
+                        .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                    registry
+                        .save(&registry_path)
+                        .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                    if json_mode {
+                        print_json(&removed)?;
+                    } else {
+                        println!("removed vault {} at {}", removed.id, removed.path.display());
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn derive_vault_id(path: &std::path::Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("vault");
+    let mut id = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            id.push(ch);
+        } else if !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id.trim_matches('-');
+    if id.is_empty() {
+        "vault".to_owned()
+    } else {
+        id.to_owned()
+    }
 }
 
 fn print_status_summary(status: &ks_core::pipeline::StatusReport) {

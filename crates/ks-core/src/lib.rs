@@ -10,6 +10,7 @@ pub mod index;
 pub mod llm;
 pub mod map_gen;
 pub mod pipeline;
+pub mod registry;
 pub mod vault;
 
 pub use domain::{
@@ -32,6 +33,9 @@ pub use pipeline::{
     AskResult, BatchOutcome, BatchStatus, CompileResult, ConflictResolutionChoice, ConflictState,
     ConflictView, ConflictsReport, IngestInput, LintReport, MapView, PipelineError, QueueEntry,
     QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice, StatusReport, VaultService,
+};
+pub use registry::{
+    CONFIG_DIR_ENV, REGISTRY_FILE, Registry, RegistryError, VaultEntry, VaultPermission,
 };
 pub use vault::{
     Budgets, GitConfig, LlmConfig, Vault, VaultConfig, VaultError, atomic_write,
