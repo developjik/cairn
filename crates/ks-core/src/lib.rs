@@ -5,6 +5,7 @@
 
 pub mod domain;
 pub mod gate;
+pub mod index;
 pub mod map_gen;
 pub mod vault;
 
@@ -16,6 +17,10 @@ pub use domain::{
 pub use gate::{
     ApplyReport, GateError, conflict_id_for, extract_anchor, normalize_excerpt,
     normalized_excerpt_hash, validate_and_apply,
+};
+pub use index::{
+    GRAPH_EXPANSION_FACTOR, LIKE_WEIGHT, SearchHit, SearchIndex, SyncReport, TRIGRAM_WEIGHT,
+    WORD_WEIGHT, index_db_path, rebuild, search, sync,
 };
 pub use map_gen::{
     MapBuild, MapError, MapReport, approx_tokens, build_maps, rebuild_maps, validate_maps,
