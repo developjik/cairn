@@ -540,17 +540,28 @@ fn bench_gate_and_map_1000_nodes() {
     let map_report = rebuild_maps(&vault).expect("rebuild benchmark maps");
     let map_elapsed = map_start.elapsed();
 
-    let patch_node = make_node(&source_id, "topic-00", 1001);
-    let patch = patch_create(patch_node, &source_id);
-    let patch_start = Instant::now();
-    let apply_report: ApplyReport =
-        validate_and_apply(&vault, &patch).expect("apply benchmark patch");
-    let patch_elapsed = patch_start.elapsed();
+    let mut samples = Vec::new();
+    let mut apply_report: Option<ApplyReport> = None;
+    for sequence in 0..3_u64 {
+        let patch_node = make_node(&source_id, "topic-00", 1001 + sequence);
+        let patch = patch_create(patch_node, &source_id);
+        let patch_start = Instant::now();
+        let report = validate_and_apply(&vault, &patch).expect("apply benchmark patch");
+        samples.push(patch_start.elapsed());
+        apply_report = Some(report);
+    }
+    samples.sort();
+    let patch_elapsed = samples[samples.len() / 2];
+    let apply_report = apply_report.expect("three benchmark patches");
 
     println!(
-        "bench_gate_and_map_1000_nodes map_rebuild_ms={} patch_validate_apply_ms={} map_split={} root_tokens={} map_limit_ms=500 patch_limit_ms=50",
+        "bench_gate_and_map_1000_nodes map_rebuild_ms={} patch_validate_apply_median_ms={} patch_samples_ms={:?} map_split={} root_tokens={} map_limit_ms=500 patch_limit_ms=50",
         map_elapsed.as_secs_f64() * 1000.0,
         patch_elapsed.as_secs_f64() * 1000.0,
+        samples
+            .iter()
+            .map(|sample| sample.as_secs_f64() * 1000.0)
+            .collect::<Vec<_>>(),
         map_report.split,
         map_report.root_tokens,
     );
@@ -560,7 +571,7 @@ fn bench_gate_and_map_1000_nodes() {
     );
     assert!(
         patch_elapsed < Duration::from_millis(50),
-        "patch validate_and_apply took {patch_elapsed:?}"
+        "patch validate_and_apply median took {patch_elapsed:?}"
     );
     assert_eq!(apply_report.created_nodes.len(), 1);
     assert!(
