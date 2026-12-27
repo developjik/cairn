@@ -498,7 +498,6 @@ impl Vault {
                 "source bytes are not valid UTF-8: {error}"
             )))
         })?;
-        let extracted = normalize_source_text(text);
         let extension = Path::new(original_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -507,6 +506,12 @@ impl Vault {
                 !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
             })
             .unwrap_or_else(|| "txt".to_owned());
+        let normalized = normalize_source_text(text);
+        let extracted = if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
+            extract_html_text(&normalized)
+        } else {
+            normalized
+        };
         let record = SourceRecord {
             id: id.clone(),
             original_name: original_name.to_owned(),
@@ -670,7 +675,193 @@ fn ensure_gitignore(root: &Path) -> Result<(), VaultError> {
 }
 
 fn normalize_source_text(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+fn extract_html_text(input: &str) -> String {
+    let mut collected = String::new();
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            if input[index..].starts_with("<!--") {
+                if let Some(end) = input[index + 4..].find("-->") {
+                    index += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            let Some(relative_end) = input[index..].find('>') else {
+                collected.push_str(&input[index..]);
+                break;
+            };
+            let tag = input[index + 1..index + relative_end].trim();
+            let closing = tag.starts_with('/');
+            let name = tag
+                .trim_start_matches('/')
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !closing && matches!(name.as_str(), "script" | "style") {
+                let needle = format!("</{name}");
+                let after_tag = index + relative_end + 1;
+                if let Some(close_relative) = input[after_tag..].to_ascii_lowercase().find(&needle)
+                {
+                    let close_start = after_tag + close_relative;
+                    if let Some(close_end) = input[close_start..].find('>') {
+                        index = close_start + close_end + 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if HTML_BLOCK_TAGS.contains(&name.as_str()) {
+                collected.push('\n');
+            }
+            index += relative_end + 1;
+            continue;
+        }
+        let next = input[index..]
+            .find('<')
+            .map(|offset| index + offset)
+            .unwrap_or(bytes.len());
+        collected.push_str(&input[index..next]);
+        index = next;
+    }
+    normalize_html_whitespace(&decode_html_entities(&collected))
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(position) = rest.find('&') {
+        output.push_str(&rest[..position]);
+        let after = &rest[position + 1..];
+        if let Some(semicolon) = after
+            .find(';')
+            .filter(|semicolon| *semicolon > 0 && *semicolon <= 16)
+            && let Some(decoded) = decode_entity(&after[..semicolon])
+        {
+            output.push_str(&decoded);
+            rest = &after[semicolon + 1..];
+            continue;
+        }
+        output.push('&');
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    if let Some(number) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = number
+            .strip_prefix('x')
+            .or_else(|| number.strip_prefix('X'))
+        {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            number.parse::<u32>().ok()?
+        };
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    let ch = match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "hellip" => '\u{2026}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "middot" => '\u{00b7}',
+        "copy" => '\u{00a9}',
+        "reg" => '\u{00ae}',
+        "times" => '\u{00d7}',
+        "laquo" => '\u{00ab}',
+        "raquo" => '\u{00bb}',
+        "bull" => '\u{2022}',
+        _ => return None,
+    };
+    Some(ch.to_string())
+}
+
+fn normalize_html_whitespace(text: &str) -> String {
+    let mut lines = Vec::new();
+    let mut previous_blank = false;
+    for raw_line in text.lines() {
+        let mut line = String::new();
+        let mut pending_space = false;
+        for ch in raw_line.chars() {
+            if ch.is_whitespace() {
+                pending_space = !line.is_empty();
+            } else {
+                if pending_space {
+                    line.push(' ');
+                    pending_space = false;
+                }
+                line.push(ch);
+            }
+        }
+        if line.is_empty() {
+            if lines.is_empty() || previous_blank {
+                continue;
+            }
+            previous_blank = true;
+            lines.push(line);
+        } else {
+            previous_blank = false;
+            lines.push(line);
+        }
+    }
+    lines.join("\n").trim().to_owned()
 }
 
 #[derive(Serialize, Deserialize)]

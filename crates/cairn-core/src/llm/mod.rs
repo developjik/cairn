@@ -371,19 +371,56 @@ pub fn extract_json(input: &str) -> Result<Value, LlmError> {
         }
     }
 
-    for (open, close) in [('{', '}'), ('[', ']')] {
-        if let Some(start) = trimmed.find(open)
-            && let Some(end) = trimmed.rfind(close)
-            && end > start
-            && let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..=end])
-        {
-            return Ok(value);
-        }
+    if let Some(value) = extract_balanced_json(trimmed) {
+        return Ok(value);
     }
 
     Err(LlmError::InvalidOutput(
         "response does not contain valid JSON".to_owned(),
     ))
+}
+
+fn extract_balanced_json(input: &str) -> Option<Value> {
+    let bytes = input.as_bytes();
+    for (start, byte) in bytes.iter().enumerate() {
+        if *byte != b'{' && *byte != b'[' {
+            continue;
+        }
+        let open = *byte;
+        let close = if open == b'{' { b'}' } else { b']' };
+        let mut depth = 0_i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, current) in bytes[start..].iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if *current == b'\\' {
+                    escaped = true;
+                } else if *current == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if *current == b'"' {
+                in_string = true;
+                continue;
+            }
+            if *current == open {
+                depth += 1;
+            } else if *current == close {
+                depth -= 1;
+                if depth == 0 {
+                    let end = start + offset;
+                    if let Ok(value) = serde_json::from_str::<Value>(&input[start..=end]) {
+                        return Some(value);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -430,6 +467,20 @@ mod tests {
             extract_json("not json"),
             Err(LlmError::InvalidOutput(_))
         ));
+    }
+
+    #[test]
+    fn extract_json_tolerates_braces_in_surrounding_prose() {
+        let object_output = "Schema note {not json} then:\n{\"a\": {\"b\": \"c}d\"}, \"ok\": true}\nTrailing } note";
+        assert_eq!(
+            extract_json(object_output).expect("embedded object after prose braces"),
+            serde_json::json!({"a": {"b": "c}d"}, "ok": true})
+        );
+        let array_output = "examples: [bad] actual [1, 2, 3] done";
+        assert_eq!(
+            extract_json(array_output).expect("embedded array after prose brackets"),
+            serde_json::json!([1, 2, 3])
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use axum::body::Body;
 use axum::extract::multipart::Multipart;
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -389,6 +389,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/revert", post(post_revert))
         .route("/api/events", get(get_events))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
         .with_state(state)
 }
@@ -750,7 +751,12 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
                 .bytes()
                 .await
                 .map_err(|error| ApiError::bad_request(format!("failed to read file: {error}")))?;
-            files.push((uploaded_name, String::from_utf8_lossy(&bytes).into_owned()));
+            let content = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                ApiError::bad_request(format!(
+                    "uploaded file {uploaded_name} is not valid UTF-8 text"
+                ))
+            })?;
+            files.push((uploaded_name, content));
         } else if field_name == "text" || field_name == "content" {
             text =
                 Some(field.text().await.map_err(|error| {

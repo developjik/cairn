@@ -971,6 +971,60 @@ fn cli_ui_subcommand_starts_loopback_server_and_prints_token_url() {
     let _ = child.wait();
 }
 
+#[tokio::test]
+async fn multipart_upload_rejects_non_utf8_and_allows_large_text() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, answer_responder);
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let boundary = "----KSBoundaryInvalidUtf8";
+    let mut invalid = Vec::new();
+    invalid.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"broken.md\"\r\nContent-Type: text/markdown\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    invalid.extend_from_slice(&[0xff, 0xfe, 0x00]);
+    invalid.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/ingest",
+        Some(TOKEN),
+        Some(Body::from(invalid)),
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+    )
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("UTF-8"),
+        "body={body}"
+    );
+
+    let large_boundary = "----KSBoundaryLargeUpload";
+    let payload = format!("# 큰 문서\n\n{}", "예약 정책 ".repeat(400_000));
+    let large_body = format!(
+        "--{large_boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.md\"\r\nContent-Type: text/markdown\r\n\r\n{payload}\r\n--{large_boundary}--\r\n"
+    );
+    assert!(large_body.len() > 2 * 1024 * 1024);
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/ingest",
+        Some(TOKEN),
+        Some(Body::from(large_body)),
+        Some(&format!("multipart/form-data; boundary={large_boundary}")),
+    )
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["queued"], true);
+    assert_eq!(body["source"]["original_name"], "large.md");
+}
+
 fn http_get(port: u16, path: &str) -> String {
     use std::net::TcpStream;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
