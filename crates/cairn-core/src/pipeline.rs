@@ -1469,9 +1469,6 @@ impl VaultService {
         let mut index = SearchIndex::open(self.vault.root())?;
         index.sync(&self.vault)?;
         let hits = index.search(query, limit)?;
-        if hits.len() >= limit {
-            return Ok(hits);
-        }
         merge_token_search(query, limit, hits, |term| Ok(index.search(term, limit)?))
     }
 
@@ -3363,11 +3360,10 @@ where
             continue;
         }
         for hit in search(&lowered)? {
-            match merged.get(&hit.node_id) {
-                Some(existing) if existing.score >= hit.score => {}
-                _ => {
-                    merged.insert(hit.node_id.clone(), hit);
-                }
+            if let Some(existing) = merged.get_mut(&hit.node_id) {
+                existing.score += hit.score;
+            } else {
+                merged.insert(hit.node_id.clone(), hit);
             }
         }
     }
@@ -3894,9 +3890,6 @@ fn readonly_search(
     limit: usize,
 ) -> Result<Vec<SearchHit>, PipelineError> {
     let hits = readonly_search_raw(vault, query, limit)?;
-    if hits.len() >= limit {
-        return Ok(hits);
-    }
     merge_token_search(query, limit, hits, |term| {
         readonly_search_raw(vault, term, limit)
     })
