@@ -797,6 +797,52 @@ fn compile_repairs_llm_citation_hash_deterministically() {
 }
 
 #[test]
+fn compile_repairs_multiformat_llm_citation_hash() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            let (sid, content) = blocks.first().expect("source block");
+            let mut node = node_for_source(sid, content, None);
+            let mut value = serde_json::to_value(PatchOp::CreateNode(node.clone())).expect("op");
+            value["data"]["citations"][0]["excerpt_hash"] = serde_json::json!("not-a-sha");
+            node.citations[0].excerpt_hash = ExcerptHash::from_bytes(&[0_u8; 32]);
+            let patch = serde_json::json!({
+                "batch_sources": [sid.as_str()],
+                "summary": "repair malformed hash",
+                "ops": [value],
+            });
+            Ok(patch.to_string())
+        }),
+    );
+    let record = service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n가용 재고만 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(
+        compiled.batches[0].status,
+        BatchStatus::Committed,
+        "{compiled:?}"
+    );
+    let nodes = service.vault().read_nodes().expect("read nodes");
+    let node = nodes.values().next().expect("node");
+    let extracted = service
+        .vault()
+        .read_source_extracted(&node.citations[0].source_id)
+        .expect("source");
+    let excerpt = extract_anchor(&extracted, &node.citations[0].anchor).expect("anchor");
+    assert_eq!(
+        node.citations[0].excerpt_hash,
+        normalized_excerpt_hash(&excerpt)
+    );
+    let _ = record;
+}
+
+#[test]
 fn compile_normalizes_real_model_ids_status_and_blank_anchor() {
     let temp = TestDir::new();
     let service = open_service(

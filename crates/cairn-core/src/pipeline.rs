@@ -2106,6 +2106,25 @@ fn normalize_llm_node_value(
     if node.get("updated_at").is_none_or(Value::is_null) {
         node.insert("updated_at".to_owned(), serde_json::json!(now_unix()));
     }
+    if let Some(Value::Array(citations)) = node.get_mut("citations") {
+        for citation in citations {
+            let Some(object) = citation.as_object_mut() else {
+                continue;
+            };
+            let valid_hash = object
+                .get("excerpt_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                });
+            if !valid_hash {
+                object.insert("excerpt_hash".to_owned(), Value::String("0".repeat(64)));
+            }
+        }
+    }
     if let Some(Value::Array(links)) = node.get_mut("links") {
         for link in links {
             if let Some(object) = link.as_object_mut()
