@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--nodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=20261227)
     parser.add_argument("--second-sample-rate", type=float, default=0.2)
+    parser.add_argument("--max-node-claims", type=int)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -153,6 +154,11 @@ def main():
             "--output", str(bundle),
             "--nodes", str(args.nodes),
             "--seed", str(args.seed),
+            *(
+                ["--max-node-claims", str(args.max_node_claims)]
+                if args.max_node_claims
+                else []
+            ),
         ],
         capture_output=True,
         text=True,
@@ -215,7 +221,7 @@ python3 {script_dir / 'eval-audit-summary.py'} --bundle {bundle}
 - 답변 문장 {manifest.get('answer_claim_rows')}행
 - gaps {manifest.get('gaps_rows')}행
 - 2차 재검토 표본: `bundle/second-review.csv`
-- 시드 `{manifest.get('seed')}`, commit `{manifest.get('vault_git_commit')}`
+- 시드 `{manifest.get('seed')}`, 노드별 최대 주장 수 `{manifest.get('max_claims_per_node')}`, commit `{manifest.get('vault_git_commit')}`
 
 ## 경고
 """ + ("\n".join(f"- {w}" for w in warnings) if warnings else "- 없음") + "\n"

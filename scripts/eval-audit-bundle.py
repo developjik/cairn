@@ -54,6 +54,40 @@ def parse_frontmatter(text):
     return fields, body
 
 
+SENTENCE_END_RE = re.compile(r"[.!?](?=\s)")
+
+
+def split_sentences(line):
+    parts = []
+    start = 0
+    for match in SENTENCE_END_RE.finditer(line):
+        end = match.end()
+        rest = line[end:].lstrip()
+        if not rest:
+            continue
+        if rest.startswith("["):
+            # Keep a trailing citation badge with the sentence it cites.
+            continue
+        token = re.search(r"([A-Za-z0-9가-힣]+)\.$", line[start:end].strip())
+        if token and len(token.group(1)) == 1 and token.group(1).isalpha():
+            # Skip initials such as "A. D.".
+            continue
+        first = rest[0]
+        if not (
+            "\uac00" <= first <= "\ud7a3"
+            or first in "\"'“”‘’([*"
+            or first.isupper()
+            or first.isdigit()
+        ):
+            continue
+        parts.append(line[start:end].strip())
+        start = end
+    tail = line[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def split_claims(text):
     claims = []
     for raw in text.splitlines():
@@ -62,9 +96,11 @@ def split_claims(text):
             continue
         line = re.sub(r"^[-*+]\s+", "", line)
         line = re.sub(r"^\d+[.)]\s+", "", line)
-        for sentence in re.split(r"(?<=[.!?])\s+", line):
+        for sentence in split_sentences(line):
             sentence = sentence.strip()
-            if len(sentence) >= 8:
+            stripped = BADGE_RE.sub("", sentence)
+            stripped = re.sub(r"[^0-9A-Za-z가-힣]", "", stripped)
+            if len(sentence) >= 8 and len(stripped) >= 4:
                 claims.append(sentence)
     return claims
 
@@ -89,7 +125,7 @@ def read_excerpt(vault, source_id, anchor):
     return text
 
 
-def node_rows(vault, nodes, sample_count, seed):
+def node_rows(vault, nodes, sample_count, seed, max_claims_per_node=None):
     chosen = list(nodes.values())
     random.Random(seed).shuffle(chosen)
     chosen = chosen[:sample_count]
@@ -103,6 +139,8 @@ def node_rows(vault, nodes, sample_count, seed):
             )
         citation_text = "\n---\n".join(citations)
         claims = split_claims(node.get("summary", "") + "\n" + node.get("body", ""))
+        if max_claims_per_node:
+            claims = claims[:max_claims_per_node]
         for claim_idx, claim in enumerate(claims, start=1):
             rows.append({
                 "sample_id": f"n{idx:03d}-{claim_idx:02d}",
@@ -199,6 +237,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--nodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=20261227)
+    parser.add_argument("--max-node-claims", type=int)
     args = parser.parse_args()
     vault = Path(args.vault)
     output = Path(args.output)
@@ -209,7 +248,7 @@ def main():
         fields["body"] = body
         if fields.get("id"):
             nodes[fields["id"]] = fields
-    nrows, sampled = node_rows(vault, nodes, args.nodes, args.seed)
+    nrows, sampled = node_rows(vault, nodes, args.nodes, args.seed, args.max_node_claims)
     write_csv(output / "nodes-audit.csv", nrows, [
         "sample_id", "node_id", "title", "claim", "citations",
         "review_support", "review_citation", "review_language", "reviewer", "note",
@@ -245,6 +284,7 @@ def main():
         "vault": str(vault),
         "vault_git_commit": vault_commit,
         "seed": args.seed,
+        "max_claims_per_node": args.max_node_claims,
         "node_files": len(nodes),
         "nodes_sampled": sampled,
         "node_claim_rows": len(nrows),
