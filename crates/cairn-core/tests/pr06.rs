@@ -797,6 +797,79 @@ fn compile_repairs_llm_citation_hash_deterministically() {
 }
 
 #[test]
+fn compile_reassigns_node_ids_that_collide_with_existing_nodes() {
+    let temp = TestDir::new();
+    let existing = Arc::new(Mutex::new(None));
+    let existing_for_mock = Arc::clone(&existing);
+    let service = open_service(
+        &temp,
+        MockLlm::new(move |_index, req| {
+            if req
+                .user_prompt
+                .contains("Compile the following new sources")
+            {
+                let blocks = source_blocks(&req.user_prompt);
+                let (sid, content) = blocks.first().expect("source block");
+                let mut node = node_for_source(sid, content, None);
+                let existing_id = existing_for_mock
+                    .lock()
+                    .expect("lock")
+                    .clone()
+                    .expect("existing id");
+                node.id = existing_id;
+                let patch = VaultPatch {
+                    batch_sources: vec![sid.clone()],
+                    summary: "collision patch".to_owned(),
+                    ops: vec![PatchOp::CreateNode(node)],
+                };
+                return Ok(serde_json::to_string(&patch).expect("serialize"));
+            }
+            Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
+        }),
+    );
+    let existing_source = service
+        .vault_ingest(&IngestInput::Text {
+            name: "existing.md".to_owned(),
+            text: "# 기존 정책\n\n기존 내용을 보존한다.\n".to_owned(),
+        })
+        .expect("ingest existing");
+    let extracted = service
+        .vault()
+        .read_source_extracted(&existing_source.id)
+        .expect("extract");
+    let existing_node = node_for_source(&existing_source.id, &extracted, None);
+    let existing_id = existing_node.id.clone();
+    service
+        .vault()
+        .write_node(&existing_node)
+        .expect("write existing node");
+    *existing.lock().expect("lock") = Some(existing_id.clone());
+
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "new.md".to_owned(),
+            text: "# 새 정책\n\n새 내용을 추가한다.\n".to_owned(),
+        })
+        .expect("ingest new");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(
+        compiled.batches[0].status,
+        BatchStatus::Committed,
+        "{compiled:?}"
+    );
+    let nodes = service.vault().read_nodes().expect("nodes");
+    assert_eq!(nodes.len(), 2);
+    assert!(
+        nodes.contains_key(&existing_id),
+        "existing node must remain"
+    );
+    let created_ids = &compiled.batches[0].created_nodes;
+    assert_eq!(created_ids.len(), 1);
+    assert_ne!(created_ids[0], existing_id);
+    assert!(nodes.contains_key(&created_ids[0]));
+}
+
+#[test]
 fn search_uses_token_fallback_for_long_natural_language_query() {
     let temp = TestDir::new();
     let service = open_service(&temp, MockLlm::new(answer_responder));

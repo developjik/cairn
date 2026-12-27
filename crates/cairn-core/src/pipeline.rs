@@ -1183,6 +1183,8 @@ impl VaultService {
                     continue;
                 }
             };
+            let existing_ids: BTreeSet<NodeId> = self.vault.read_nodes()?.keys().cloned().collect();
+            reassign_colliding_node_ids(&mut patch, &existing_ids);
             let patch_sources: BTreeSet<SourceId> = patch.batch_sources.iter().cloned().collect();
             if patch_sources != batch_set {
                 let message = "VaultPatch batch_sources do not match the compiled batch".to_owned();
@@ -2205,6 +2207,30 @@ fn normalize_llm_patch_value(mut value: Value) -> Value {
         replace_llm_node_refs(op, &remap);
     }
     value
+}
+
+fn reassign_colliding_node_ids(patch: &mut VaultPatch, existing_ids: &BTreeSet<NodeId>) {
+    let mut used = existing_ids.clone();
+    for op in &mut patch.ops {
+        let node = match op {
+            PatchOp::CreateNode(node) => Some(node),
+            PatchOp::SupersedeNode { new_node, .. } => Some(new_node),
+            PatchOp::UpdateNode { .. } | PatchOp::CreateConflict { .. } => None,
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        if used.contains(&node.id) {
+            let mut fresh = NodeId::new();
+            while used.contains(&fresh) {
+                fresh = NodeId::new();
+            }
+            node.id = fresh.clone();
+            used.insert(fresh);
+        } else {
+            used.insert(node.id.clone());
+        }
+    }
 }
 
 fn normalized_llm_topic_slug(raw: &str) -> String {
