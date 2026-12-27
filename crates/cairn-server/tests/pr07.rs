@@ -3,12 +3,12 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use cairn_core::Vault;
 use cairn_core::domain::{
-    CitationAnchor, Confidence, KnowledgeNode, NodeId, NodeKind, NodeStatus, PatchOp, SourceId,
-    TopicSlug, VaultPatch,
+    CitationAnchor, Confidence, Edge, EdgeRel, KnowledgeNode, NodeId, NodeKind, NodeStatus,
+    PatchOp, SourceId, TopicSlug, VaultPatch,
 };
 use cairn_core::gate::normalized_excerpt_hash;
 use cairn_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
-use cairn_core::pipeline::VaultService;
+use cairn_core::pipeline::{IngestInput, VaultService};
 use cairn_server::server;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tower::ServiceExt;
 
@@ -930,6 +930,14 @@ async fn conflicts_resolve_and_sse_emits_four_stage_events() {
         );
     }
     assert!(events.iter().any(|event| event["type"] == "complete"));
+    assert!(
+        stage_events.iter().any(|event| {
+            event["stage"] == 2
+                && event["status"] == "running"
+                && event["message"].as_str().unwrap_or("").contains("배치")
+        }),
+        "expected per-batch progress event: {events:?}"
+    );
 
     // Conflicts include claim excerpts.
     let conflicts =
@@ -1101,4 +1109,327 @@ fn http_get(port: u16, path: &str) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read response");
     response
+}
+
+struct SlowLlm {
+    started: Arc<AtomicBool>,
+}
+
+impl LlmProvider for SlowLlm {
+    fn id(&self) -> &'static str {
+        "slow"
+    }
+
+    fn probe(&self) -> Result<Vec<String>, LlmError> {
+        Ok(vec!["slow-model".to_owned()])
+    }
+
+    fn complete(
+        &self,
+        _model: &str,
+        _req: LlmRequest,
+        cancel: CancelFlag,
+    ) -> Result<String, LlmError> {
+        self.started.store(true, Ordering::SeqCst);
+        for _ in 0..200 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LlmError::ProcessFailed("cancelled".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(LlmError::Timeout)
+    }
+}
+
+#[tokio::test]
+async fn compile_cancel_keeps_source_pending_and_reads_are_not_blocked() {
+    let temp = TestDir::new();
+    let root = temp.vault_path();
+    Vault::init(&root, "pr07-cancel").expect("init vault");
+    let vault = Vault::open(&root).expect("open vault");
+    let started = Arc::new(AtomicBool::new(false));
+    let service = VaultService::with_provider(
+        vault,
+        Box::new(SlowLlm {
+            started: Arc::clone(&started),
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "slow.md".to_owned(),
+            text: "# 느린 문서\n\n예약 정책 한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let compile_app = app.clone();
+    let compile_task = tokio::spawn(async move {
+        let response = send(
+            &compile_app,
+            Method::POST,
+            "/api/compile",
+            Some(TOKEN),
+            Some(json_body(json!({"run_id": "run-cancel-test"}))),
+            Some("application/json"),
+        )
+        .await;
+        json_response(response).await
+    });
+
+    for _ in 0..200 {
+        if started.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        started.load(Ordering::SeqCst),
+        "slow provider did not start"
+    );
+
+    let map = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(&app, Method::GET, "/api/map", Some(TOKEN), None, None),
+    )
+    .await
+    .expect("map must not wait for compile");
+    assert_eq!(map.status(), StatusCode::OK);
+
+    let cancel = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/compile/cancel",
+            Some(TOKEN),
+            Some(json_body(json!({"run_id": "run-cancel-test"}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancel.0, StatusCode::OK);
+    assert_eq!(cancel.1["cancelled"], true);
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), compile_task)
+        .await
+        .expect("compile finishes after cancel")
+        .expect("compile task join");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cancelled"], true);
+    assert_eq!(body["batches"][0]["status"], "failed");
+    assert!(
+        body["batches"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("취소")
+    );
+
+    let status =
+        json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
+    assert_eq!(status.0, StatusCode::OK);
+    assert_eq!(status.1["pending_queue"], 1);
+    assert_eq!(
+        status.1["failed_queue"].as_array().expect("failed").len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn queue_retry_and_discard_endpoints_manage_failed_sources() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, |_index, req| {
+        let blocks = source_blocks(&req.user_prompt);
+        if blocks
+            .iter()
+            .any(|(_, content)| content.to_lowercase().contains("bad"))
+        {
+            Ok("not json at all".to_owned())
+        } else {
+            patch_for_prompt(req)
+        }
+    });
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let ingest = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            Some(TOKEN),
+            Some(json_body(
+                json!({"name": "bad.md", "text": "# 나쁜 문서\n\nbad\n"}),
+            )),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::OK);
+    let source_id = ingest.1["sources"][0]["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned();
+
+    let compile =
+        json_response(send(&app, Method::POST, "/api/compile", Some(TOKEN), None, None).await)
+            .await;
+    assert_eq!(compile.0, StatusCode::OK);
+    assert_eq!(compile.1["batches"][0]["status"], "failed");
+
+    let status =
+        json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
+    assert_eq!(status.1["pending_queue"], 1);
+    assert_eq!(
+        status.1["failed_queue"].as_array().expect("failed").len(),
+        1
+    );
+    assert_eq!(status.1["failed_queue"][0]["source_id"], source_id.as_str());
+    assert_eq!(status.1["failed_queue"][0]["attempts"], 1);
+
+    let retried = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/queue/retry",
+            Some(TOKEN),
+            Some(json_body(json!({"source_id": source_id}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retried.0, StatusCode::OK);
+    assert_eq!(retried.1["affected"][0], source_id.as_str());
+    assert_eq!(retried.1["pending_queue"], 1);
+    assert_eq!(
+        retried.1["failed_queue"].as_array().expect("failed").len(),
+        0
+    );
+
+    let compile_again =
+        json_response(send(&app, Method::POST, "/api/compile", Some(TOKEN), None, None).await)
+            .await;
+    assert_eq!(compile_again.1["batches"][0]["status"], "failed");
+
+    let discarded = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/queue/discard",
+            Some(TOKEN),
+            Some(json_body(json!({"source_id": source_id}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(discarded.0, StatusCode::OK);
+    assert_eq!(discarded.1["affected"][0], source_id.as_str());
+    assert_eq!(discarded.1["pending_queue"], 0);
+    assert_eq!(
+        discarded.1["failed_queue"]
+            .as_array()
+            .expect("failed")
+            .len(),
+        0
+    );
+
+    let missing = send(
+        &app,
+        Method::POST,
+        "/api/queue/discard",
+        Some(TOKEN),
+        Some(json_body(json!({"source_id": source_id}))),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn map_exposes_backlinks_and_unlinked_mentions_and_recover_endpoint_commits() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, |_index, _req| Ok("{}".to_owned()));
+    let root = temp.vault_path();
+    let vault = service.vault();
+    let source = vault
+        .ingest_source("relations.md", b"# relations\n\nbody\n", 1)
+        .expect("ingest source");
+    let mut node_a = node_for_source(
+        &source.id,
+        "# 예약 정책\n\n예약 정책 요약",
+        Some("예약 정책"),
+    );
+    let mut node_b = node_for_source(
+        &source.id,
+        "# 반품 정책\n\n반품 정책 요약",
+        Some("반품 정책"),
+    );
+    node_a.links = vec![Edge {
+        target: node_b.id.clone(),
+        rel: EdgeRel::Supports,
+    }];
+    node_b.body = format!("반품 정책은 {}와 함께 검토한다.", node_a.title);
+    vault.write_node(&node_a).expect("write node a");
+    vault.write_node(&node_b).expect("write node b");
+    assert!(vault_status_dirty(&root));
+
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+    let recovered = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/recover",
+            Some(TOKEN),
+            Some(json_body(json!({}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(recovered.0, StatusCode::OK);
+    assert_eq!(recovered.1["recovered"], true);
+    assert!(recovered.1["commit"].as_str().is_some());
+    assert!(!vault_status_dirty(&root));
+
+    let map = json_response(
+        send(
+            &app,
+            Method::GET,
+            "/api/map?topic=inventory-policy",
+            Some(TOKEN),
+            None,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(map.0, StatusCode::OK);
+    let backlinks = map.1["backlinks"][node_b.id.as_str()]
+        .as_array()
+        .expect("backlinks for node b");
+    assert!(
+        backlinks
+            .iter()
+            .any(|item| item["node_id"] == node_a.id.as_str() && item["rel"] == "supports"),
+        "backlinks: {backlinks:?}"
+    );
+    let mentions = map.1["unlinked_mentions"][node_b.id.as_str()]
+        .as_array()
+        .expect("mentions for node b");
+    assert!(
+        mentions
+            .iter()
+            .any(|item| item["node_id"] == node_a.id.as_str()),
+        "mentions: {mentions:?}"
+    );
+}
+
+fn vault_status_dirty(root: &Path) -> bool {
+    !cairn_core::git::porcelain_status(root)
+        .expect("status")
+        .is_empty()
 }

@@ -195,18 +195,57 @@ impl Daemon {
                         ))
                     })?
                     .to_owned();
-                let text = String::from_utf8(bytes).map_err(|error| {
-                    PipelineError::InvalidArgument(format!(
-                        "invalid source record: source bytes are not valid UTF-8: {}",
-                        error.utf8_error()
-                    ))
-                })?;
-                json!({"name": name, "text": text})
+                let text = self.post_multipart(&name, &bytes)?;
+                return parse_json(&text);
             }
             IngestSource::Url(url) => json!({"url": url}),
             IngestSource::Text { name, text } => json!({"name": name, "text": text}),
         };
         self.post_json("/api/ingest", body)
+    }
+
+    fn post_multipart(&self, name: &str, bytes: &[u8]) -> Result<String, PipelineError> {
+        let boundary = format!(
+            "----cairn-boundary-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let safe_name = name.replace(['\r', '\n', '"'], "_");
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        self.send_raw(
+            "/api/ingest",
+            &body,
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+    }
+
+    fn send_raw(
+        &self,
+        path: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<String, PipelineError> {
+        let url = format!("{}{}", self.base_url, path);
+        let request = self
+            .agent
+            .request("POST", &url)
+            .set("X-Cairn-Token", &self.token)
+            .set("Content-Type", content_type);
+        let outcome = request.send_bytes(body);
+        let response = outcome.map_err(map_ureq_error)?;
+        response.into_string().map_err(|error| {
+            PipelineError::InvalidArgument(format!("invalid server response: {error}"))
+        })
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, PipelineError> {

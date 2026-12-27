@@ -13,6 +13,7 @@
     status: null,
     conflicts: null,
     runId: null,
+    compiling: false,
     lastAsk: null,
     sse: null,
     recentSources: [],
@@ -141,10 +142,12 @@
     if (!bar || !status) return;
     const stale = (status.stale_nodes || []).length;
     const expiring = (status.expiring_soon || []).length;
+    const failed = (status.failed_queue || []).length;
     const git = status.git || {};
     bar.innerHTML = `
       <span class="chip" data-testid="status-nodes"><span class="chip-label">노드</span>${status.node_count}</span>
       <span class="chip ${status.pending_queue ? 'warn' : ''}" data-testid="status-queue"><span class="chip-label">대기열</span>${status.pending_queue}</span>
+      ${failed ? `<span class="chip warn" data-testid="status-failed"><span class="chip-label">실패</span>${failed}</span>` : ''}
       <span class="chip ${stale + expiring ? 'warn' : ''}" data-testid="status-stale"><span class="chip-label">만료·예정</span>${stale + expiring}</span>
       <span class="chip ${git.dirty ? 'warn' : 'ok'}" data-testid="status-git"><span class="chip-label">Git</span>${esc(git.branch || '—')} · ${git.is_repo ? (git.dirty ? '변경' : '깨끗') : '없음'}</span>
       <span class="chip accent" data-testid="status-llm"><span class="chip-label">LLM</span>${esc(status.llm_adapter || '—')}</span>
@@ -193,6 +196,7 @@
     if (vaultName) vaultName.textContent = status.name || status.vault;
     renderStatusBar(status);
     renderHealth(status);
+    renderFailedQueue(status);
     return status;
   }
 
@@ -557,6 +561,18 @@
         .map((citation) => `<button class="cite-link" type="button" data-source="${esc(citation.source_id)}" data-anchor="${esc(citation.anchor)}">${esc(shortId(citation.source_id))} · ${esc(citation.anchor)}</button>`)
         .join('');
       const statusText = statusLabel(node);
+      const backlinks = (data.backlinks || {})[node.id] || [];
+      const mentions = (data.unlinked_mentions || {})[node.id] || [];
+      const backlinkHtml = backlinks.length
+        ? `<div class="relation-row"><span class="muted small">백링크</span>${backlinks
+            .map((item) => `<span class="badge">← ${esc(item.title)} · ${esc(item.rel)}</span>`)
+            .join('')}</div>`
+        : '';
+      const mentionHtml = mentions.length
+        ? `<div class="relation-row"><span class="muted small">링크 없는 언급</span>${mentions
+            .map((item) => `<span class="badge warn">${esc(item.title)}</span>`)
+            .join('')}</div>`
+        : '';
       return `
         <article class="node-card" data-node-id="${esc(node.id)}">
           <div class="node-card-head">
@@ -567,6 +583,8 @@
           </div>
           <p class="node-summary">${esc(node.summary || '')}</p>
           <div class="citation-row">${citations || '<span class="muted small">인용 없음</span>'}</div>
+          ${backlinkHtml}
+          ${mentionHtml}
           ${node.body ? `<details style="margin-top:8px"><summary class="muted small" style="cursor:pointer">본문 읽기</summary><pre class="map-md" style="margin-top:6px">${esc(node.body)}</pre></details>` : ''}
         </article>`;
     }).join('');
@@ -804,31 +822,98 @@
     if (revert) revert.disabled = !commit;
   }
 
+  function newRunId() {
+    return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function setCompiling(active) {
+    state.compiling = active;
+    const cancel = $('#compile-cancel');
+    if (cancel) {
+      cancel.classList.toggle('hidden', !active);
+      cancel.disabled = false;
+      cancel.textContent = '컴파일 취소';
+    }
+    const compileBtn = $('#compile-now');
+    if (compileBtn) compileBtn.disabled = active;
+  }
+
+  async function cancelCompile() {
+    if (!state.runId) return;
+    const button = $('#compile-cancel');
+    if (button) {
+      button.disabled = true;
+      button.textContent = '취소 중…';
+    }
+    try {
+      const result = await api('/api/compile/cancel', {
+        method: 'POST',
+        body: { run_id: state.runId },
+      });
+      toast(result.cancelled ? '컴파일 취소를 요청했습니다.' : '실행 중인 컴파일이 없습니다.');
+    } catch (error) {
+      toast(error.message, 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
   async function compileNow(runId) {
     clearIngestError();
+    const activeRunId = runId || newRunId();
+    state.runId = activeRunId;
+    const label = $('#run-id-label');
+    if (label) label.textContent = activeRunId;
+    setCompiling(true);
     try {
       const response = await api('/api/compile', {
         method: 'POST',
-        body: { run_id: runId || null },
+        body: { run_id: activeRunId },
       });
-      state.runId = response.run_id || runId || null;
-      const label = $('#run-id-label');
+      state.runId = response.run_id || activeRunId;
       if (label) label.textContent = state.runId || '';
       const summary = response.summary || {};
       const batches = response.batches || [];
       const compiled = response.compiled_sources || [];
-      setStage(2, 'done', `${batches.length}개 배치 · 원본 ${compiled.length}개`);
-      setStage(3, 'done', `노드 ${summary.added ?? 0} 추가 · ${summary.superseded ?? 0} 대체 · 모순 ${summary.conflicts ?? 0}`);
-      const ok = !response.rate_limited && !(summary.errors && summary.errors.length);
-      setStage(4, ok ? 'done' : 'error', summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음'));
+      const errors = summary.errors || [];
+      const cancelled = response.cancelled || summary.cancelled;
+      if (cancelled) {
+        setStage(2, 'error', '컴파일이 취소되었습니다.');
+        setStage(3, 'error', '커밋 게이트 검증 중단');
+        setStage(
+          4,
+          summary.commit ? 'done' : 'error',
+          summary.commit ? `커밋 ${shortId(summary.commit)}` : '커밋 없음'
+        );
+        showIngestError('컴파일이 취소되었습니다.');
+      } else if (errors.length) {
+        const message = errors.join('\n');
+        setStage(2, 'error', errors[0]);
+        setStage(3, 'error', errors[0]);
+        setStage(
+          4,
+          summary.commit ? 'done' : 'error',
+          summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음')
+        );
+        showIngestError(message);
+      } else {
+        setStage(2, 'done', `${batches.length}개 배치 · 원본 ${compiled.length}개`);
+        setStage(3, 'done', `노드 ${summary.added ?? 0} 추가 · ${summary.superseded ?? 0} 대체 · 모순 ${summary.conflicts ?? 0}`);
+        const ok = !response.rate_limited;
+        setStage(4, ok ? 'done' : 'error', summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음'));
+      }
       renderSummary(summary);
       await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
       if ((summary.conflicts || 0) > 0 || state.tab === 'review') {
         loadConflicts().catch(() => {});
       }
+      return response;
     } catch (error) {
       setStage(2, 'error', error.message);
       showIngestError(error.message);
+      toast(error.message, 'error');
+      return null;
+    } finally {
+      setCompiling(false);
     }
   }
 
@@ -1031,6 +1116,9 @@
       for (const topic of sets.highlightTopics) {
         parts.push(`<span class="trace-chip accent">주제 ${esc(slugTitle(topic))}</span>`);
       }
+      for (const section of (sets.trace.matched_sections || []).slice(0, 3)) {
+        parts.push(`<span class="trace-chip">섹션 ${esc(section)}</span>`);
+      }
       const readCount = sets.trace.read_nodes?.length || 0;
       const candidateCount = sets.trace.candidate_nodes?.length || 0;
       parts.push(`<span class="trace-chip">후보 ${candidateCount} → 읽음 ${readCount} → 인용 ${sets.used.size}</span>`);
@@ -1046,13 +1134,31 @@
     card?.classList.remove('hidden');
     const body = $('#answer-body');
     body.innerHTML = renderMarkdown(result.answer_markdown || '');
+    const verification = result.verification || [];
+    const failedClaims = verification.filter((check) => !check.verified);
     const note = $('#answer-model-note');
     if (note) {
-      note.textContent = result.error
+      const base = result.error
         ? `AI 오류 · ${result.error}`
         : result.trace?.answer_ai_used
           ? 'AI 종합 · 원본 대조 완료'
           : '저장된 근거 요약';
+      note.textContent = verification.length
+        ? `${base} · 문장 검증 ${verification.length - failedClaims.length}/${verification.length}`
+        : base;
+    }
+    const claimBanner = $('#claim-check');
+    const claimList = $('#claim-list');
+    if (claimBanner && claimList) {
+      if (failedClaims.length) {
+        claimBanner.classList.remove('hidden');
+        claimList.innerHTML = failedClaims
+          .map((check) => `<li>${esc(check.sentence)} <span class="muted small">(${esc(check.reason || '검증 실패')})</span></li>`)
+          .join('');
+      } else {
+        claimBanner.classList.add('hidden');
+        claimList.innerHTML = '';
+      }
     }
     const gaps = result.gaps || [];
     const banner = $('#gaps-banner');
@@ -1113,6 +1219,69 @@
   /* ------------------------------------------------------------------ */
   /* Review & Health                                                    */
   /* ------------------------------------------------------------------ */
+
+  function renderFailedQueue(status) {
+    const root = $('#failed-queue-list');
+    const count = $('#failed-queue-count');
+    if (!root) return;
+    const failed = (status && status.failed_queue) || [];
+    if (count) {
+      count.textContent = String(failed.length);
+      count.classList.toggle('has-open', failed.length > 0);
+    }
+    if (!failed.length) {
+      root.innerHTML = '';
+      return;
+    }
+    root.innerHTML = failed
+      .map((entry) => `
+        <div class="panel failed-queue-item" data-source-id="${esc(entry.source_id)}" data-testid="failed-queue-item">
+          <div class="failed-queue-head">
+            <span><strong>${esc(shortId(entry.source_id))}</strong></span>
+            <span class="muted small">시도 ${entry.attempts}회 · ${esc(fmtRelative(entry.enqueued_at))}</span>
+          </div>
+          <p class="failed-queue-error">${esc(entry.last_error || '알 수 없는 오류')}</p>
+          <div class="actions">
+            <button class="btn small" data-queue-action="retry" type="button">다시 시도</button>
+            <button class="btn ghost small" data-queue-action="discard" type="button">건너뛰기</button>
+          </div>
+        </div>`)
+      .join('');
+  }
+
+  async function handleQueueAction(action, sourceId, button) {
+    if (!sourceId) return;
+    if (button) button.disabled = true;
+    try {
+      if (action === 'retry') {
+        const report = await api('/api/queue/retry', {
+          method: 'POST',
+          body: { source_id: sourceId },
+        });
+        if (!report.affected || !report.affected.length) {
+          toast('다시 시도할 실패 항목이 없습니다.', 'error');
+          return;
+        }
+        const response = await compileNow(newRunId());
+        if (response) {
+          toast(response.summary?.message || '재시도 컴파일을 마쳤습니다.');
+        } else {
+          await loadStatus();
+        }
+      } else {
+        const report = await api('/api/queue/discard', {
+          method: 'POST',
+          body: { source_id: sourceId },
+        });
+        toast(`큐에서 제거했습니다 (${report.affected?.length || 0}건)`);
+        await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
 
   async function loadConflicts() {
     const data = await api('/api/conflicts');
@@ -1232,6 +1401,20 @@
     }
   }
 
+  async function recoverVault() {
+    try {
+      const report = await api('/api/recover', { method: 'POST', body: {} });
+      if (report.recovered) {
+        toast(`미커밋 변경을 복구 커밋 ${shortId(report.commit)}로 마무리했습니다.`);
+      } else {
+        toast('복구할 컴파일 변경이 없습니다.');
+      }
+      await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
   async function syncVault() {
     const button = $('#sync-button');
     if (button) button.disabled = true;
@@ -1306,6 +1489,7 @@
     $('#paste-submit')?.addEventListener('click', submitPaste);
     $('#url-submit')?.addEventListener('click', submitUrl);
     $('#compile-now')?.addEventListener('click', manualCompile);
+    $('#compile-cancel')?.addEventListener('click', cancelCompile);
     $('#revert-button')?.addEventListener('click', revertLastBatch);
 
     // Ask controls.
@@ -1331,6 +1515,13 @@
       }
     });
     $('#sync-button')?.addEventListener('click', syncVault);
+    $('#recover-button')?.addEventListener('click', recoverVault);
+    $('#failed-queue-list')?.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-queue-action]');
+      if (!button) return;
+      const item = button.closest('[data-source-id]');
+      handleQueueAction(button.dataset.queueAction, item?.dataset.sourceId, button);
+    });
     $('#conflicts-list')?.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-choice]');
       if (!button) return;

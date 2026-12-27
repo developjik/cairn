@@ -853,3 +853,346 @@ fn compile_normalizes_real_model_ids_status_and_blank_anchor() {
         normalized_excerpt_hash(&excerpt)
     );
 }
+
+#[test]
+fn failed_batch_does_not_block_later_batches() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|index, req| {
+            if index == 0 {
+                Ok("not json at all".to_owned())
+            } else {
+                patch_for_prompt(req)
+            }
+        }),
+    );
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let record = service
+            .vault_ingest(&IngestInput::Text {
+                name: format!("doc{i}.md"),
+                text: format!("# 문서 {i}\n\n내용 {i}: 예약 정책 조항 {i}\n"),
+            })
+            .expect("ingest");
+        ids.push(record.id);
+    }
+
+    let first = service.vault_compile().expect("first compile");
+    assert_eq!(first.batches.len(), 2);
+    assert_eq!(first.batches[0].status, BatchStatus::Failed);
+    assert_eq!(first.batches[1].status, BatchStatus::Committed);
+    assert_eq!(first.compiled_sources, vec![ids[3].clone()]);
+    assert_eq!(first.remaining_pending, 3);
+
+    let queue = queue_entries(&service);
+    assert_eq!(queue.len(), 3);
+    for entry in &queue {
+        assert_eq!(entry["status"], "failed");
+        assert_eq!(entry["attempts"], 1);
+        assert!(entry["last_error"].as_str().is_some());
+    }
+
+    let status = service.vault_status().expect("status");
+    assert_eq!(status.failed_queue.len(), 3);
+
+    let second = service.vault_compile().expect("second compile");
+    assert_eq!(second.batches.len(), 1);
+    assert_eq!(second.batches[0].status, BatchStatus::Committed);
+    assert_eq!(second.remaining_pending, 0);
+    assert_eq!(service.vault().read_nodes().expect("nodes").len(), 4);
+    assert!(queue_entries(&service).is_empty());
+}
+
+#[test]
+fn failed_source_stops_retrying_after_attempt_cap() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, _req| Ok("not json at all".to_owned())),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "bad.md".to_owned(),
+            text: "# 실패 문서\n\n한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+
+    for _ in 0..3 {
+        let result = service.vault_compile().expect("compile");
+        assert_eq!(result.batches.len(), 1);
+        assert_eq!(result.batches[0].status, BatchStatus::Failed);
+        assert_eq!(result.remaining_pending, 1);
+    }
+    let queue = queue_entries(&service);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["attempts"], 3);
+    assert_eq!(queue[0]["status"], "failed");
+
+    let skipped = service.vault_compile().expect("capped compile");
+    assert!(skipped.batches.is_empty());
+    assert_eq!(skipped.remaining_pending, 1);
+
+    let status = service.vault_status().expect("status");
+    assert_eq!(status.failed_queue.len(), 1);
+    assert_eq!(status.failed_queue[0].attempts, 3);
+    let lint = service.vault_lint().expect("lint");
+    assert!(
+        lint.issues
+            .iter()
+            .any(|issue| issue.contains("failed compile after 3 attempt")),
+        "lint should surface failed queue entries: {:?}",
+        lint.issues
+    );
+}
+
+#[test]
+fn retry_and_discard_queue_actions_update_failed_entries() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, _req| Ok("not json at all".to_owned())),
+    );
+    let record = service
+        .vault_ingest(&IngestInput::Text {
+            name: "bad.md".to_owned(),
+            text: "# 실패 문서\n\n한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    let first = service.vault_compile().expect("compile");
+    assert_eq!(first.batches[0].status, BatchStatus::Failed);
+
+    let retried = service
+        .retry_failed_sources(Some(record.id.as_str()))
+        .expect("retry");
+    assert_eq!(retried.affected, vec![record.id.clone()]);
+    assert_eq!(retried.pending_queue, 1);
+    assert!(retried.failed_queue.is_empty());
+    let queue = queue_entries(&service);
+    assert_eq!(queue[0]["status"], "pending");
+    assert_eq!(queue[0]["attempts"], 0);
+    assert!(queue[0]["last_error"].is_null());
+
+    let failed = service.vault_compile().expect("compile again");
+    assert_eq!(failed.batches[0].status, BatchStatus::Failed);
+    let discarded = service
+        .discard_queue_source(record.id.as_str())
+        .expect("discard");
+    assert_eq!(discarded.affected, vec![record.id.clone()]);
+    assert_eq!(discarded.pending_queue, 0);
+    assert!(discarded.failed_queue.is_empty());
+    assert!(queue_entries(&service).is_empty());
+
+    let missing = service.discard_queue_source("0".repeat(64).as_str());
+    assert!(matches!(missing, Err(PipelineError::NotFound(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_document_ingest_uses_configured_converter() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestDir::new();
+    let converter = temp.path.join("fake-converter");
+    fs::write(
+        &converter,
+        "#!/bin/sh\ncat \"$1\" >/dev/null\nprintf '# 변환된 PDF\\n\\nPDF에서 추출한 예약 정책\\n'\n",
+    )
+    .expect("write converter");
+    fs::set_permissions(&converter, fs::Permissions::from_mode(0o755)).expect("chmod converter");
+
+    let root = temp.vault_path();
+    Vault::init(&root, "converter-vault").expect("init vault");
+    let config_path = root.join("vault.toml");
+    let text = fs::read_to_string(&config_path).expect("read config");
+    let replacement = format!(
+        "doc_converter = \"{}\"",
+        converter.to_str().expect("utf8 converter path")
+    );
+    assert!(text.contains("doc_converter = \"\""));
+    fs::write(
+        &config_path,
+        text.replace("doc_converter = \"\"", &replacement),
+    )
+    .expect("write config");
+    let vault = Vault::open(&root).expect("open configured vault");
+    let bytes = b"\x00\x01binary pdf bytes";
+    let record = vault
+        .ingest_source("policy.pdf", bytes, 10)
+        .expect("ingest converted pdf");
+    assert_eq!(record.extension, "pdf");
+    let extracted = vault
+        .read_source_extracted(&record.id)
+        .expect("read extracted");
+    assert!(extracted.contains("변환된 PDF"));
+    assert!(extracted.contains("PDF에서 추출한 예약 정책"));
+    let raw = fs::read(vault.source_dir(&record.id).join("raw.pdf")).expect("raw preserved");
+    assert_eq!(raw, bytes);
+    let again = vault
+        .ingest_source("policy.pdf", bytes, 11)
+        .expect("idempotent ingest");
+    assert_eq!(again.id, record.id);
+
+    let default_root = temp.path.join("default-vault");
+    let default_vault = Vault::init(&default_root, "default-vault").expect("init default");
+    let error = default_vault
+        .ingest_source("policy.pdf", b"\x00\x01other pdf", 12)
+        .expect_err("missing converter should fail");
+    assert!(
+        error.to_string().contains("requires a converter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn pending_compile_changes_recover_on_demand_and_at_compile_start() {
+    let temp = TestDir::new();
+    let service = open_service(&temp, MockLlm::new(|_index, req| patch_for_prompt(req)));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "doc.md".to_owned(),
+            text: "# 원본 문서\n\n예약 정책 한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let node = service
+        .vault()
+        .read_nodes()
+        .expect("nodes")
+        .into_values()
+        .next()
+        .expect("node");
+    let mut changed = node.clone();
+    changed.summary = "복구 전 변경".to_owned();
+    service.vault().write_node(&changed).expect("dirty node");
+
+    let status = service.vault_status().expect("status");
+    assert!(status.git.dirty);
+    let lint = service.vault_lint().expect("lint");
+    assert!(
+        lint.issues
+            .iter()
+            .any(|issue| issue.contains("recover pending compile")),
+        "lint issues: {:?}",
+        lint.issues
+    );
+
+    let recovered = service.vault_recover().expect("recover");
+    assert!(recovered.recovered);
+    assert!(recovered.commit.is_some());
+    assert!(
+        recovered
+            .files
+            .iter()
+            .any(|path| path.starts_with("nodes/")),
+        "recovered files: {:?}",
+        recovered.files
+    );
+    assert!(!service.vault_status().expect("status").git.dirty);
+
+    changed.summary = "두 번째 변경".to_owned();
+    service
+        .vault()
+        .write_node(&changed)
+        .expect("dirty node again");
+    let compile = service.vault_compile().expect("compile recovers");
+    assert!(compile.batches.is_empty());
+    assert!(!service.vault_status().expect("status").git.dirty);
+    assert_eq!(
+        service.vault().read_node(&node.id).expect("node").summary,
+        "두 번째 변경"
+    );
+}
+
+#[test]
+fn sources_only_dirty_worktree_is_not_committed_by_recovery() {
+    let temp = TestDir::new();
+    let service = open_service(&temp, MockLlm::new(|_index, _req| Ok("{}".to_owned())));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "pending.md".to_owned(),
+            text: "# 대기 문서\n\n내용\n".to_owned(),
+        })
+        .expect("ingest");
+    let recovered = service.vault_recover().expect("recover");
+    assert!(!recovered.recovered);
+    assert!(
+        !recovered.files.iter().any(|path| path.starts_with("nodes/")
+            || path.starts_with("maps/")
+            || path.starts_with("conflicts/")),
+        "files: {:?}",
+        recovered.files
+    );
+    assert!(service.vault_status().expect("status").git.dirty);
+}
+
+#[test]
+fn ask_reports_claim_level_citation_verification() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            if req
+                .user_prompt
+                .contains("Compile the following new sources")
+            {
+                return patch_for_prompt(req);
+            }
+            if req
+                .user_prompt
+                .contains("Return only JSON: {\"topic_maps\"")
+            {
+                return Ok("{\"topic_maps\":[],\"queries\":[]}".to_owned());
+            }
+            if req.user_prompt.contains("answer_markdown") {
+                let Some(node_id) = first_node_id_from_prompt(&req.user_prompt) else {
+                    return Err(LlmError::InvalidOutput("no node id".to_owned()));
+                };
+                let answer = serde_json::json!({
+                    "answer_markdown": format!(
+                        "가용 재고가 부족하면 가용 수량만큼 예약합니다. [1:{node_id}]\n\n달에서 온 외계인이 세금을 낸다. [1:{node_id}]"
+                    ),
+                    "used_nodes": [node_id.as_str()],
+                    "gaps": [],
+                    "trace": {}
+                });
+                return Ok(answer.to_string());
+            }
+            Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "예약정책.md".to_owned(),
+            text: "# 주문 부분 예약 정책\n\n가용 재고가 부족하면 가용 수량만큼 먼저 예약합니다.\n"
+                .to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let answer = service
+        .vault_ask("주문 부분 예약 정책은 무엇인가?")
+        .expect("ask");
+    assert!(
+        answer
+            .verification
+            .iter()
+            .any(|check| check.verified && check.sentence.contains("예약")),
+        "verification: {:?}",
+        answer.verification
+    );
+    let rejected = answer
+        .verification
+        .iter()
+        .find(|check| check.sentence.contains("외계인"))
+        .expect("uncited-different claim sentence");
+    assert!(!rejected.verified);
+    assert!(
+        rejected
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("lexical overlap"),
+        "reason: {:?}",
+        rejected.reason
+    );
+}

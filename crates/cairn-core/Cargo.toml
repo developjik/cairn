@@ -4,6 +4,9 @@ version = "0.2.0"
 edition = "2024"
 publish = false
 
+[features]
+kiwi = ["dep:kiwi-rs"]
+
 [dependencies]
 hex = "0.4.3"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -15,3 +18,4 @@ toml = "1.2.3"
 ulid = "3.0.0"
 url = "2.5.9"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+kiwi-rs = { version = "2026.10.17", optional = true }

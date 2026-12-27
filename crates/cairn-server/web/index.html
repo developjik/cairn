@@ -88,7 +88,7 @@
         <div class="ingest-layout">
           <div class="panel input-panel">
             <div id="dropzone" class="dropzone" data-testid="dropzone" tabindex="0" role="button" aria-label="파일을 끌어다 놓거나 클릭해 선택">
-              <input id="file-input" data-testid="file-input" type="file" multiple hidden accept=".md,.markdown,.txt,.json,.csv,.yaml,.yml,.toml,.rs,.ts,.tsx,.js,.jsx,.py,.go,.java,.sql,.html,.css">
+              <input id="file-input" data-testid="file-input" type="file" multiple hidden accept=".md,.markdown,.txt,.json,.csv,.yaml,.yml,.toml,.rs,.ts,.tsx,.js,.jsx,.py,.go,.java,.sql,.html,.css,.pdf,.doc,.docx,.pptx,.xlsx">
               <div class="drop-icon">⇧</div>
               <strong>파일을 여기로 드래그앤드롭</strong>
               <span>또는 클릭해 문서 선택 (Markdown, TXT, JSON, 코드)</span>
@@ -112,7 +112,10 @@
           <div class="panel pipeline-panel">
             <div class="panel-heading">
               <h3>파이프라인 진행</h3>
-              <span id="run-id-label" class="muted small"></span>
+              <div class="heading-right">
+                <span id="run-id-label" class="muted small"></span>
+                <button id="compile-cancel" class="btn ghost small hidden" data-testid="compile-cancel" type="button">컴파일 취소</button>
+              </div>
             </div>
             <ol class="steps" id="ingest-steps" data-testid="ingest-steps">
               <li class="step" data-stage="1" data-testid="stage-1">
@@ -191,6 +194,10 @@
                   <strong>저장소에서 확인되지 않은 내용</strong>
                   <ul id="gaps-list"></ul>
                 </div>
+                <div id="claim-check" class="gaps-banner hidden" data-testid="claim-check">
+                  <strong>인용 검증이 약한 문장</strong>
+                  <ul id="claim-list"></ul>
+                </div>
                 <div id="used-nodes" class="used-nodes"></div>
               </div>
               <div id="ask-empty" class="empty-state small">
@@ -220,11 +227,17 @@
             <p class="muted">열린 모순을 좌우 비교로 검토하고 결정적 해소 커밋을 남깁니다.</p>
           </div>
           <div class="actions">
+            <button id="recover-button" class="btn ghost" type="button">미커밋 복구</button>
             <button id="sync-button" class="btn" type="button">Git 동기화</button>
             <button id="review-refresh" class="btn ghost" type="button">새로고침</button>
           </div>
         </div>
         <div class="health-grid" id="health-grid"></div>
+        <div class="review-heading">
+          <h3>실패한 원본 <span id="failed-queue-count" class="count-badge" data-testid="failed-queue-count">0</span></h3>
+          <span class="muted small">다시 시도하면 컴파일을 즉시 실행하고, 건너뛰면 큐에서 제거합니다. 원본 파일은 sources에 남습니다.</span>
+        </div>
+        <div id="failed-queue-list" class="failed-queue-list" data-testid="failed-queue-list"></div>
         <div class="review-heading">
           <h3>열린 모순 <span id="open-conflict-count" class="count-badge" data-testid="open-conflict-count">0</span></h3>
           <span class="muted small">A 채택 / B 채택은 패자를 Superseded로 보존하고, 조건부 공존은 양쪽을 유지합니다.</span>

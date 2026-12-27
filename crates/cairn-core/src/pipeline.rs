@@ -10,10 +10,10 @@ use crate::domain::{
 };
 use crate::gate::{self, GateError};
 use crate::git::{self, CommitBatch, GitError};
-use crate::index::{self, IndexError, SearchHit, SearchIndex};
+use crate::index::{self, IndexError, SearchHit, SearchIndex, strip_josa};
 use crate::llm::{
     CancelFlag, CliKind, CliProvider, FallbackProvider, LlmError, LlmProvider, LlmRequest, Ollama,
-    OpenAiCompatible, PiProvider, extract_json,
+    OpenAiCompatible, PiProvider, extract_json, is_cancelled,
 };
 use crate::map_gen::{self, MapError, approx_tokens, build_maps};
 use crate::registry::Registry;
@@ -27,11 +27,13 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_BATCH_SOURCES: usize = 3;
 const MAX_BATCH_CHARS: usize = 24_000;
+const MAX_COMPILE_ATTEMPTS: u32 = 3;
 const ASK_CANDIDATE_LIMIT: usize = 12;
 const ROUTE_MAP_LIMIT: usize = 3;
 const ROUTE_QUERY_LIMIT: usize = 4;
@@ -280,6 +282,7 @@ pub enum IngestInput {
     File(PathBuf),
     Url(String),
     Text { name: String, text: String },
+    Bytes { name: String, bytes: Vec<u8> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,12 +339,27 @@ pub struct CompileResult {
     pub remaining_pending: usize,
     pub rate_limited: bool,
     pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
+
+#[derive(Clone, Debug)]
+pub struct CompileProgress {
+    pub stage: u8,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub status: &'static str,
+    pub message: String,
+    pub data: Value,
+}
+
+pub type CompileProgressSink = Arc<dyn Fn(CompileProgress) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueStatus {
     Pending,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +369,13 @@ pub struct QueueEntry {
     pub enqueued_at: u64,
     pub attempts: u32,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueActionReport {
+    pub affected: Vec<SourceId>,
+    pub pending_queue: usize,
+    pub failed_queue: Vec<QueueEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +419,8 @@ pub struct RetrieveTrace {
     pub route_ai_used: bool,
     #[serde(default)]
     pub answer_ai_used: bool,
+    #[serde(default)]
+    pub matched_sections: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +430,14 @@ pub struct AskCitation {
     pub title: String,
     #[serde(default)]
     pub source_ids: Vec<SourceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCheck {
+    pub sentence: String,
+    pub cited_nodes: Vec<NodeId>,
+    pub verified: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -417,6 +452,8 @@ pub struct AskResult {
     pub vault_ids: Vec<String>,
     #[serde(default)]
     pub citations: Vec<AskCitation>,
+    #[serde(default)]
+    pub verification: Vec<ClaimCheck>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +547,8 @@ pub struct StatusReport {
     pub open_conflicts: usize,
     pub resolved_conflicts: usize,
     pub pending_queue: usize,
+    #[serde(default)]
+    pub failed_queue: Vec<QueueEntry>,
     pub stale_nodes: Vec<StaleNode>,
     pub git: GitStatus,
     pub llm_adapter: String,
@@ -615,10 +654,80 @@ impl VaultService {
 
     pub fn is_pending(&self, source_id: &SourceId) -> Result<bool, PipelineError> {
         let queue = self.load_queue()?;
-        Ok(queue
+        Ok(queue.entries.iter().any(|entry| {
+            entry.source_id == *source_id
+                && (entry.status == QueueStatus::Pending || entry.attempts < MAX_COMPILE_ATTEMPTS)
+        }))
+    }
+
+    pub fn retry_failed_sources(
+        &self,
+        source_id: Option<&str>,
+    ) -> Result<QueueActionReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        let mut queue = self.load_queue()?;
+        let target = match source_id {
+            Some(raw) => Some(
+                SourceId::parse(raw.trim())
+                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut affected = Vec::new();
+        for entry in &mut queue.entries {
+            if entry.status != QueueStatus::Failed {
+                continue;
+            }
+            if target.as_ref().is_some_and(|id| entry.source_id != *id) {
+                continue;
+            }
+            entry.status = QueueStatus::Pending;
+            entry.attempts = 0;
+            entry.last_error = None;
+            affected.push(entry.source_id.clone());
+        }
+        if affected.is_empty()
+            && let Some(id) = target
+        {
+            return Err(PipelineError::NotFound(format!("failed queue source {id}")));
+        }
+        if !affected.is_empty() {
+            self.save_queue(&queue)?;
+        }
+        Ok(self.queue_action_report(&queue, affected))
+    }
+
+    pub fn discard_queue_source(
+        &self,
+        source_id: &str,
+    ) -> Result<QueueActionReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        let id = SourceId::parse(source_id.trim())
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let mut queue = self.load_queue()?;
+        let before = queue.entries.len();
+        queue.entries.retain(|entry| entry.source_id != id);
+        if queue.entries.len() == before {
+            return Err(PipelineError::NotFound(format!("queue source {id}")));
+        }
+        self.save_queue(&queue)?;
+        Ok(self.queue_action_report(&queue, vec![id]))
+    }
+
+    fn queue_action_report(&self, queue: &QueueFile, affected: Vec<SourceId>) -> QueueActionReport {
+        let failed_queue = queue
             .entries
             .iter()
-            .any(|entry| entry.source_id == *source_id && entry.status == QueueStatus::Pending))
+            .filter(|entry| entry.status == QueueStatus::Failed)
+            .cloned()
+            .collect();
+        QueueActionReport {
+            affected,
+            pending_queue: queue.entries.len(),
+            failed_queue,
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -627,12 +736,6 @@ impl VaultService {
 
     pub fn vault_map(&self, topic: Option<&str>) -> Result<MapView, PipelineError> {
         let nodes = self.vault.read_nodes()?;
-        let budgets = &self.vault.config().budgets;
-        let build = build_maps(
-            nodes.values(),
-            budgets.root_map_max_tokens,
-            budgets.topic_map_max_tokens,
-        )?;
         let root_path = self.vault.maps_dir().join("MAP.md");
         let root = if root_path.is_file() {
             fs::read_to_string(&root_path).map_err(|error| VaultError::Io {
@@ -640,7 +743,13 @@ impl VaultService {
                 source: error,
             })?
         } else {
-            build.root.clone()
+            let budgets = &self.vault.config().budgets;
+            build_maps(
+                nodes.values(),
+                budgets.root_map_max_tokens,
+                budgets.topic_map_max_tokens,
+            )?
+            .root
         };
         let mut counts: BTreeMap<TopicSlug, usize> = BTreeMap::new();
         for node in nodes.values() {
@@ -715,6 +824,7 @@ impl VaultService {
             IngestInput::Text { name, text } => {
                 self.vault.ingest_source(name, text.as_bytes(), now)?
             }
+            IngestInput::Bytes { name, bytes } => self.vault.ingest_source(name, bytes, now)?,
             IngestInput::Url(url) => {
                 let (name, bytes) = fetch_url(url)?;
                 self.vault.ingest_source(&name, &bytes, now)?
@@ -765,8 +875,20 @@ impl VaultService {
         &self,
         cancel: CancelFlag,
     ) -> Result<CompileResult, PipelineError> {
+        self.vault_compile_with_progress(cancel, None)
+    }
+
+    pub fn vault_compile_with_progress(
+        &self,
+        cancel: CancelFlag,
+        progress: Option<CompileProgressSink>,
+    ) -> Result<CompileResult, PipelineError> {
         self.ensure_writable()?;
         let _lock = self.vault.lock_writes()?;
+        let recovery = git::recover_pending_compile(&self.vault)?;
+        if recovery.recovered {
+            emit_recovery_progress(&progress, &recovery);
+        }
         let mut queue = self.load_queue()?;
         let existing_nodes = self.vault.read_nodes()?;
         let cited: BTreeSet<SourceId> = existing_nodes
@@ -787,13 +909,44 @@ impl VaultService {
             extracted.insert(entry.source_id.clone(), text);
         }
 
-        let batches = build_batches(&queue.entries, &extracted);
+        let eligible: Vec<QueueEntry> = queue
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.status == QueueStatus::Pending || entry.attempts < MAX_COMPILE_ATTEMPTS
+            })
+            .cloned()
+            .collect();
+        let batches = build_batches(&eligible, &extracted);
+        let total_batches = batches.len();
+        let emit = |event: CompileProgress| {
+            if let Some(sink) = &progress {
+                sink(event);
+            }
+        };
         let mut outcomes = Vec::new();
         let mut compiled_sources = Vec::new();
         let mut rate_limited = false;
         let mut retry_after_secs = None;
+        let mut cancelled = false;
 
         for (batch_index, batch) in batches.into_iter().enumerate() {
+            if is_cancelled(&cancel) {
+                cancelled = true;
+                emit(CompileProgress {
+                    stage: 2,
+                    key: "ai_patch_generation",
+                    label: "AI 패치 생성",
+                    status: "error",
+                    message: "컴파일이 취소되었습니다.".to_owned(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "cancelled": true,
+                    }),
+                });
+                break;
+            }
             let batch_set: BTreeSet<SourceId> = batch.iter().cloned().collect();
             let records = batch
                 .iter()
@@ -806,6 +959,18 @@ impl VaultService {
             let context_limit = self.vault.config().budgets.compile_context_max_nodes;
             let context = compile_context(&self.vault, &texts, context_limit)?;
             let request = build_compile_request(&records, &texts, &context);
+            emit(CompileProgress {
+                stage: 2,
+                key: "ai_patch_generation",
+                label: "AI 패치 생성",
+                status: "running",
+                message: format!("배치 {}/{} 패치 생성 중", batch_index + 1, total_batches),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
             let call = self
                 .provider
                 .complete(self.model(), request, cancel.clone());
@@ -813,14 +978,50 @@ impl VaultService {
             let raw = match call {
                 Ok(raw) => raw,
                 Err(error) => {
+                    if is_cancelled(&cancel) {
+                        cancelled = true;
+                        let message = "컴파일이 취소되었습니다.".to_owned();
+                        emit(CompileProgress {
+                            stage: 2,
+                            key: "ai_patch_generation",
+                            label: "AI 패치 생성",
+                            status: "error",
+                            message: message.clone(),
+                            data: serde_json::json!({
+                                "batch_index": batch_index,
+                                "total_batches": total_batches,
+                                "cancelled": true,
+                            }),
+                        });
+                        outcomes.push(failed_outcome(
+                            batch_index,
+                            &batch,
+                            BatchStatus::Failed,
+                            message,
+                        ));
+                        break;
+                    }
                     let (status, is_rate_limit, retry) = match &error {
                         LlmError::RateLimited { retry_after_secs } => {
                             (BatchStatus::RateLimited, true, *retry_after_secs)
                         }
                         _ => (BatchStatus::Failed, false, None),
                     };
-                    mark_queue_failure(&mut queue, &batch_set, &error.to_string());
+                    let message = error.to_string();
+                    mark_queue_failure(&mut queue, &batch_set, &message, !is_rate_limit);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(BatchOutcome {
                         batch_index,
                         source_ids: batch.clone(),
@@ -831,13 +1032,14 @@ impl VaultService {
                         updated_nodes: Vec::new(),
                         superseded_nodes: Vec::new(),
                         conflicts: Vec::new(),
-                        error: Some(error.to_string()),
+                        error: Some(message),
                     });
                     if is_rate_limit {
                         rate_limited = true;
                         retry_after_secs = retry;
+                        break;
                     }
-                    break;
+                    continue;
                 }
             };
 
@@ -845,15 +1047,27 @@ impl VaultService {
                 Ok(value) => value,
                 Err(error) => {
                     let message = error.to_string();
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
             let value = normalize_llm_patch_value(value);
@@ -861,67 +1075,167 @@ impl VaultService {
                 Ok(patch) => patch,
                 Err(error) => {
                     let message = format!("invalid VaultPatch JSON: {error}");
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
             let patch_sources: BTreeSet<SourceId> = patch.batch_sources.iter().cloned().collect();
             if patch_sources != batch_set {
                 let message = "VaultPatch batch_sources do not match the compiled batch".to_owned();
-                mark_queue_failure(&mut queue, &batch_set, &message);
+                mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
+                emit(CompileProgress {
+                    stage: 2,
+                    key: "ai_patch_generation",
+                    label: "AI 패치 생성",
+                    status: "error",
+                    message: message.clone(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "source_ids": batch,
+                    }),
+                });
                 outcomes.push(failed_outcome(
                     batch_index,
                     &batch,
                     BatchStatus::Failed,
                     message,
                 ));
-                break;
+                continue;
             }
+            emit(CompileProgress {
+                stage: 2,
+                key: "ai_patch_generation",
+                label: "AI 패치 생성",
+                status: "done",
+                message: format!(
+                    "배치 {}/{} 패치 생성 완료 · 원본 {}개",
+                    batch_index + 1,
+                    total_batches,
+                    batch.len()
+                ),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
 
             // LLMs cannot reliably compute SHA-256 hashes. The anchor itself is
             // still validated against the immutable source; the excerpt hash is
             // recomputed deterministically here before the strict commit gate.
             if let Err(message) = repair_llm_citation_hashes(&self.vault, &mut patch) {
-                mark_queue_failure(&mut queue, &batch_set, &message);
+                mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
+                emit(CompileProgress {
+                    stage: 3,
+                    key: "commit_gate_validation",
+                    label: "커밋 게이트 검증",
+                    status: "error",
+                    message: message.clone(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "source_ids": batch,
+                    }),
+                });
                 outcomes.push(failed_outcome(
                     batch_index,
                     &batch,
                     BatchStatus::Failed,
                     message,
                 ));
-                break;
+                continue;
             }
 
+            emit(CompileProgress {
+                stage: 3,
+                key: "commit_gate_validation",
+                label: "커밋 게이트 검증",
+                status: "running",
+                message: format!("배치 {}/{} 게이트 검증 중", batch_index + 1, total_batches),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
             let report = match gate::validate_and_apply(&self.vault, &patch) {
                 Ok(report) => report,
                 Err(error) => {
                     let message = format!("patch rejected by commit gate: {error}");
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 3,
+                        key: "commit_gate_validation",
+                        label: "커밋 게이트 검증",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
+            emit(CompileProgress {
+                stage: 3,
+                key: "commit_gate_validation",
+                label: "커밋 게이트 검증",
+                status: "done",
+                message: format!(
+                    "배치 {}/{} 노드 {}개 생성 · {}개 갱신 · {}개 대체 · 모순 {}건",
+                    batch_index + 1,
+                    total_batches,
+                    report.created_nodes.len(),
+                    report.updated_nodes.len(),
+                    report.superseded_nodes.len(),
+                    report.conflicts.len()
+                ),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "added": report.created_nodes.len(),
+                    "updated": report.updated_nodes.len(),
+                    "superseded": report.superseded_nodes.len(),
+                    "conflicts": report.conflicts.len(),
+                }),
+            });
 
             index::sync(&self.vault)?;
             let mut node_ids = report.created_nodes.clone();
             node_ids.extend(report.updated_nodes.iter().cloned());
             node_ids.extend(report.superseded_nodes.iter().cloned());
-            let commit_report = git::auto_commit(
+            let commit_report = match git::auto_commit(
                 &self.vault,
                 &CommitBatch {
                     summary: patch.summary.clone(),
@@ -929,7 +1243,44 @@ impl VaultService {
                     node_ids,
                     conflict_ids: report.conflicts.clone(),
                 },
-            )?;
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    let message = error.to_string();
+                    emit(CompileProgress {
+                        stage: 4,
+                        key: "git_commit",
+                        label: "Git 커밋",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                        }),
+                    });
+                    return Err(error.into());
+                }
+            };
+            emit(CompileProgress {
+                stage: 4,
+                key: "git_commit",
+                label: "Git 커밋",
+                status: "done",
+                message: match commit_report.commit.as_deref() {
+                    Some(commit) => format!(
+                        "배치 {}/{} 커밋 {}",
+                        batch_index + 1,
+                        total_batches,
+                        &commit[..commit.len().min(10)]
+                    ),
+                    None => format!("배치 {}/{} 새 커밋 없음", batch_index + 1, total_batches),
+                },
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "commit": commit_report.commit,
+                }),
+            });
 
             queue
                 .entries
@@ -957,6 +1308,7 @@ impl VaultService {
             remaining_pending,
             rate_limited,
             retry_after_secs,
+            cancelled,
         })
     }
 
@@ -997,6 +1349,29 @@ impl VaultService {
 
         let (mut hits, mut search_queries) =
             search_question(&index, question, ASK_CANDIDATE_LIMIT)?;
+        let mut matched_sections = Vec::new();
+        for section in index.search_sections(question, 5)? {
+            let Ok(node) = self.vault.read_node(&section.node_id) else {
+                continue;
+            };
+            if matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            ) {
+                continue;
+            }
+            matched_sections.push(format!("{} › {}", node.title, section.heading));
+            if !hits.iter().any(|hit| hit.node_id == section.node_id) {
+                hits.push(SearchHit {
+                    node_id: section.node_id,
+                    title: node.title,
+                    summary: node.summary,
+                    score: section.score,
+                    expanded: false,
+                });
+            }
+        }
+        trace.matched_sections = matched_sections;
         let low_info = hits.is_empty()
             || hits.len() < LOW_INFO_HIT_COUNT
             || hits.iter().all(|hit| hit.expanded);
@@ -1100,6 +1475,7 @@ impl VaultService {
                 error: None,
                 vault_ids,
                 citations: Vec::new(),
+                verification: Vec::new(),
             });
         }
 
@@ -1114,6 +1490,8 @@ impl VaultService {
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
                     let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
+                    let verification =
+                        verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
                     Ok(AskResult {
                         question: question.to_owned(),
                         answer_markdown: answer.answer_markdown,
@@ -1123,6 +1501,7 @@ impl VaultService {
                         error: None,
                         vault_ids,
                         citations,
+                        verification,
                     })
                 }
                 Err(message) => Ok(evidence_fallback(
@@ -1350,6 +1729,12 @@ impl VaultService {
         Ok(git::revert_commit(&self.vault)?)
     }
 
+    pub fn vault_recover(&self) -> Result<git::RecoveryReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        Ok(git::recover_pending_compile(&self.vault)?)
+    }
+
     // ---------------------------------------------------------------------
     // lint / status
     // ---------------------------------------------------------------------
@@ -1390,6 +1775,12 @@ impl VaultService {
         });
         let conflicts = self.vault_conflicts()?;
         let queue = self.load_queue()?;
+        let failed_queue: Vec<QueueEntry> = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.status == QueueStatus::Failed)
+            .cloned()
+            .collect();
         let git = git_status(self.vault.root());
         Ok(StatusReport {
             vault: self.vault.root().display().to_string(),
@@ -1404,6 +1795,7 @@ impl VaultService {
             open_conflicts: conflicts.open.len(),
             resolved_conflicts: conflicts.resolved.len(),
             pending_queue: queue.entries.len(),
+            failed_queue,
             stale_nodes,
             git,
             llm_adapter: self.provider.id().to_owned(),
@@ -1427,11 +1819,19 @@ impl VaultService {
                 status.pending_queue
             ));
         }
+        for entry in &status.failed_queue {
+            issues.push(format!(
+                "source {} failed compile after {} attempt(s): {}",
+                entry.source_id,
+                entry.attempts,
+                entry.last_error.as_deref().unwrap_or("unknown error")
+            ));
+        }
         if status.open_conflicts > 0 {
             issues.push(format!("{} open conflict(s)", status.open_conflicts));
         }
         if status.git.is_repo && status.git.dirty {
-            issues.push("git worktree has uncommitted changes".to_owned());
+            issues.push("git worktree has uncommitted changes; recover pending compile changes or commit manually".to_owned());
         }
         for node in nodes.values() {
             if node.citations.is_empty() && !matches!(node.status, NodeStatus::Superseded { .. }) {
@@ -1466,11 +1866,45 @@ impl VaultService {
 // queue and compile helpers
 // -------------------------------------------------------------------------
 
-fn mark_queue_failure(queue: &mut QueueFile, batch: &BTreeSet<SourceId>, message: &str) {
+fn emit_recovery_progress(progress: &Option<CompileProgressSink>, recovery: &git::RecoveryReport) {
+    if let Some(sink) = progress {
+        let message = match recovery.commit.as_deref() {
+            Some(commit) => format!(
+                "이전 미커밋 컴파일 변경을 복구 커밋 {}로 마무리했습니다.",
+                &commit[..commit.len().min(10)]
+            ),
+            None => "이전 미커밋 컴파일 변경을 복구했습니다.".to_owned(),
+        };
+        sink(CompileProgress {
+            stage: 4,
+            key: "git_commit",
+            label: "Git 커밋",
+            status: "done",
+            message,
+            data: serde_json::json!({
+                "recovered": true,
+                "commit": recovery.commit,
+                "files": recovery.files,
+            }),
+        });
+    }
+}
+
+fn mark_queue_failure(
+    queue: &mut QueueFile,
+    batch: &BTreeSet<SourceId>,
+    message: &str,
+    permanent_failure: bool,
+) {
     for entry in &mut queue.entries {
         if batch.contains(&entry.source_id) {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.last_error = Some(message.to_owned());
+            entry.status = if permanent_failure {
+                QueueStatus::Failed
+            } else {
+                QueueStatus::Pending
+            };
         }
     }
 }
@@ -1527,6 +1961,39 @@ fn build_batches(
     batches
 }
 
+fn lexical_tokens(text: &str) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    #[cfg(feature = "kiwi")]
+    for token in crate::index::kiwi_content_tokens(text) {
+        tokens.insert(token);
+    }
+    for raw in text.split(|ch: char| !ch.is_alphanumeric()) {
+        let lowered = raw.to_lowercase();
+        if lowered.chars().count() < 2 {
+            continue;
+        }
+        let stripped = strip_josa(&lowered);
+        let base = if stripped.chars().count() >= 2 {
+            stripped.clone()
+        } else {
+            lowered.clone()
+        };
+        tokens.insert(lowered);
+        tokens.insert(base.clone());
+        if base.chars().any(is_hangul) {
+            let chars: Vec<char> = base.chars().collect();
+            for window in chars.windows(2) {
+                tokens.insert(window.iter().collect::<String>());
+            }
+        }
+    }
+    tokens
+}
+
+fn is_hangul(ch: char) -> bool {
+    matches!(ch, '\u{AC00}'..='\u{D7A3}')
+}
+
 fn compile_context(
     vault: &Vault,
     source_texts: &[String],
@@ -1536,15 +2003,10 @@ fn compile_context(
         return Ok(Vec::new());
     }
     let nodes = vault.read_nodes()?;
-    let mut tokens = BTreeSet::new();
-    for text in source_texts {
-        for token in text.split(|ch: char| !ch.is_alphanumeric()) {
-            let lowered = token.to_lowercase();
-            if lowered.chars().count() >= 2 {
-                tokens.insert(lowered);
-            }
-        }
-    }
+    let source_tokens: BTreeSet<String> = source_texts
+        .iter()
+        .flat_map(|text| lexical_tokens(text))
+        .collect();
     let mut scored: Vec<(usize, u64, NodeId, crate::domain::KnowledgeNode)> = Vec::new();
     for node in nodes.values() {
         if !matches!(
@@ -1564,10 +2026,8 @@ fn compile_context(
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let score = tokens
-            .iter()
-            .filter(|token| haystack.to_lowercase().contains(token.as_str()))
-            .count();
+        let haystack_tokens = lexical_tokens(&haystack);
+        let score = source_tokens.intersection(&haystack_tokens).count();
         scored.push((score, node.updated_at, node.id.clone(), node.clone()));
     }
     scored.sort_by(|left, right| {
@@ -2105,9 +2565,11 @@ fn evidence_fallback(
     }
     trace.used_nodes = used_nodes.clone();
     let citations = citations_for(vault_id, nodes, &used_nodes);
+    let answer_markdown = lines.join("\n");
+    let verification = verify_answer_claims(&answer_markdown, nodes, &[]);
     AskResult {
         question: question.to_owned(),
-        answer_markdown: lines.join("\n"),
+        answer_markdown,
         used_nodes,
         gaps: vec![
             "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
@@ -2116,7 +2578,126 @@ fn evidence_fallback(
         error,
         vault_ids: vault_ids.to_vec(),
         citations,
+        verification,
     }
+}
+
+fn split_markdown_sentences(markdown: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut in_code = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.starts_with('#') {
+            continue;
+        }
+        let content = trimmed
+            .trim_start_matches(['-', '*', '>', ' '])
+            .trim_start()
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .trim_start_matches('.')
+            .trim_start();
+        if content.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = content.chars().collect();
+        let mut current = String::new();
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            current.push(ch);
+            index += 1;
+            if matches!(ch, '.' | '?' | '!') {
+                let mut lookahead = index;
+                while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                    lookahead += 1;
+                }
+                if lookahead < chars.len()
+                    && chars[lookahead] == '['
+                    && let Some(close_offset) =
+                        chars[lookahead..].iter().position(|value| *value == ']')
+                {
+                    let close = lookahead + close_offset;
+                    let marker: String = chars[lookahead..=close].iter().collect();
+                    if marker.chars().count() >= 8 && marker.contains(':') {
+                        for value in &chars[index..=close] {
+                            current.push(*value);
+                        }
+                        index = close + 1;
+                    }
+                }
+                let sentence = current.trim().to_owned();
+                if sentence.chars().count() >= 6 {
+                    sentences.push(sentence);
+                }
+                current.clear();
+            }
+        }
+        let sentence = current.trim().to_owned();
+        if sentence.chars().count() >= 6 {
+            sentences.push(sentence);
+        }
+    }
+    sentences
+}
+
+fn verify_answer_claims(
+    answer_markdown: &str,
+    nodes: &[KnowledgeNode],
+    evidence: &[SourceEvidence],
+) -> Vec<ClaimCheck> {
+    let mut texts: BTreeMap<NodeId, String> = BTreeMap::new();
+    for node in nodes {
+        let mut text = format!("{} {} {}", node.title, node.summary, node.body);
+        for citation in &node.citations {
+            for item in evidence {
+                if item.source_id == citation.source_id {
+                    text.push(' ');
+                    text.push_str(&item.excerpt);
+                }
+            }
+        }
+        texts.insert(node.id.clone(), text);
+    }
+    let mut checks = Vec::new();
+    for sentence in split_markdown_sentences(answer_markdown) {
+        let mut cited_nodes = Vec::new();
+        for node_id in extract_node_ids(&sentence) {
+            if !cited_nodes.contains(&node_id) && texts.contains_key(&node_id) {
+                cited_nodes.push(node_id);
+            }
+        }
+        if cited_nodes.is_empty() {
+            checks.push(ClaimCheck {
+                sentence,
+                cited_nodes,
+                verified: false,
+                reason: Some("no read node citation".to_owned()),
+            });
+            continue;
+        }
+        let sentence_tokens = lexical_tokens(&sentence);
+        let verified = cited_nodes.iter().any(|node_id| {
+            texts.get(node_id).is_some_and(|text| {
+                let node_tokens = lexical_tokens(text);
+                !sentence_tokens.is_disjoint(&node_tokens)
+            })
+        });
+        checks.push(ClaimCheck {
+            sentence,
+            cited_nodes,
+            verified,
+            reason: if verified {
+                None
+            } else {
+                Some("no lexical overlap with cited node evidence".to_owned())
+            },
+        });
+    }
+    checks
 }
 
 fn citations_for(vault_id: &str, nodes: &[KnowledgeNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
@@ -2494,6 +3075,7 @@ pub fn vault_ask_multi(
             error: None,
             vault_ids,
             citations: Vec::new(),
+            verification: Vec::new(),
         });
     }
 
@@ -2525,6 +3107,10 @@ pub fn vault_ask_multi(
                 trace.answer_ai_used = true;
                 trace.used_nodes = answer.used_nodes.clone();
                 let citations = multi_citations_for(&merged, &answer.used_nodes);
+                let flat_nodes: Vec<KnowledgeNode> =
+                    merged.iter().map(|item| item.node.clone()).collect();
+                let verification =
+                    verify_answer_claims(&answer.answer_markdown, &flat_nodes, &evidence);
                 Ok(AskResult {
                     question: question.to_owned(),
                     answer_markdown: answer.answer_markdown,
@@ -2534,6 +3120,7 @@ pub fn vault_ask_multi(
                     error: None,
                     vault_ids,
                     citations,
+                    verification,
                 })
             }
             Err(message) => Ok(multi_evidence_fallback(
@@ -2848,9 +3435,12 @@ fn multi_evidence_fallback(
     }
     trace.used_nodes = used_nodes.clone();
     let citations = multi_citations_for(nodes, &used_nodes);
+    let answer_markdown = lines.join("\n");
+    let flat_nodes: Vec<KnowledgeNode> = nodes.iter().map(|item| item.node.clone()).collect();
+    let verification = verify_answer_claims(&answer_markdown, &flat_nodes, &[]);
     AskResult {
         question: question.to_owned(),
-        answer_markdown: lines.join("\n"),
+        answer_markdown,
         used_nodes,
         gaps: vec![
             "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
@@ -2859,6 +3449,7 @@ fn multi_evidence_fallback(
         error,
         vault_ids: vault_ids.to_vec(),
         citations,
+        verification,
     }
 }
 
@@ -3011,6 +3602,14 @@ fn url_file_name(url: &str, content_type: &str) -> String {
         "json"
     } else if content_type.contains("markdown") {
         "md"
+    } else if content_type.contains("pdf") {
+        "pdf"
+    } else if content_type.contains("wordprocessingml") || content_type.contains("msword") {
+        "docx"
+    } else if content_type.contains("presentationml") {
+        "pptx"
+    } else if content_type.contains("spreadsheetml") {
+        "xlsx"
     } else {
         "txt"
     };
@@ -3032,7 +3631,55 @@ fn url_file_name(url: &str, content_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_map_topics, url_file_name};
+    use super::{compile_context, parse_map_topics, url_file_name};
+    use crate::domain::{
+        CitationAnchor, Confidence, ExcerptHash, KnowledgeNode, NodeId, NodeKind, NodeStatus,
+        SourceId, TopicSlug,
+    };
+    use crate::vault::Vault;
+    use std::fs;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn test_vault(name: &str) -> (std::path::PathBuf, Vault) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cairn-pipeline-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault = Vault::init(&root, name).expect("init vault");
+        (root, vault)
+    }
+
+    fn context_node(
+        source_id: &SourceId,
+        title: &str,
+        summary: &str,
+        topic: &str,
+        updated_at: u64,
+    ) -> KnowledgeNode {
+        KnowledgeNode {
+            id: NodeId::new(),
+            kind: NodeKind::Decision,
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            status: NodeStatus::Active,
+            confidence: Confidence::High,
+            valid_until: None,
+            topics: vec![TopicSlug::parse(topic).expect("topic")],
+            entities: Vec::new(),
+            citations: vec![CitationAnchor {
+                source_id: source_id.clone(),
+                anchor: "L1".to_owned(),
+                excerpt_hash: ExcerptHash::from_bytes(b"context"),
+            }],
+            links: Vec::new(),
+            body: summary.to_owned(),
+            updated_at,
+        }
+    }
 
     #[test]
     fn url_file_name_treats_html_content_type_as_html() {
@@ -3047,6 +3694,10 @@ mod tests {
         assert_eq!(
             url_file_name("https://example.com/data", "application/json"),
             "data.json"
+        );
+        assert_eq!(
+            url_file_name("https://example.com/download", "application/pdf"),
+            "download.pdf"
         );
     }
 
@@ -3064,5 +3715,74 @@ mod tests {
         );
         let detailed = "# Knowledge Map\n\n## topic-00\n\n- node\n";
         assert_eq!(parse_map_topics(Some(detailed)), vec!["topic-00"]);
+    }
+
+    #[test]
+    fn compile_context_matches_korean_particles() {
+        let (root, vault) = test_vault("context-korean");
+        let source = vault
+            .ingest_source("base.md", b"# base\n\nbase text\n", 1)
+            .expect("ingest");
+        vault
+            .write_node(&context_node(
+                &source.id,
+                "예약 결제 정책",
+                "예약을 처리할 때 재고를 확인한다.",
+                "reservation-policy",
+                10,
+            ))
+            .expect("write relevant node");
+        vault
+            .write_node(&context_node(
+                &source.id,
+                "디자인 가이드",
+                "버튼 색상과 간격을 정한다.",
+                "design-guide",
+                20,
+            ))
+            .expect("write unrelated node");
+
+        let context = compile_context(&vault, &["예약은 재고가 부족하면 거절한다".to_owned()], 1)
+            .expect("compile context");
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].title, "예약 결제 정책");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bench_compile_context_1000_nodes() {
+        let (root, vault) = test_vault("context-bench");
+        let source = vault
+            .ingest_source("base.md", b"# base\n\nbase text\n", 1)
+            .expect("ingest");
+        for index in 0..1000_u64 {
+            let node = context_node(
+                &source.id,
+                &format!("주제 {index} 예약 정책"),
+                &format!("재고 예약 처리 조항 {index}"),
+                &format!("topic-{:02}", index % 20),
+                index + 1,
+            );
+            vault.write_node(&node).expect("write benchmark node");
+        }
+        let start = Instant::now();
+        let context = compile_context(
+            &vault,
+            &["예약은 재고가 부족하면 주문 전체를 거절한다".to_owned()],
+            15,
+        )
+        .expect("compile context benchmark");
+        let elapsed = start.elapsed();
+        println!(
+            "bench_compile_context_1000_nodes elapsed_ms={:.2} selected={} limit_ms=500",
+            elapsed.as_secs_f64() * 1000.0,
+            context.len()
+        );
+        assert_eq!(context.len(), 15);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "compile_context took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

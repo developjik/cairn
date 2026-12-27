@@ -18,17 +18,19 @@ use cairn_core::SearchHit;
 use cairn_core::agent::{AgentHealth, check_health};
 use cairn_core::domain::{EdgeRel, KnowledgeNode, NodeId, NodeStatus, SourceRecord};
 use cairn_core::git;
+use cairn_core::llm::CancelFlag;
 use cairn_core::pipeline::{
-    AskResult, CompileResult, ConflictResolutionChoice, ConflictsReport, IngestInput, LintReport,
-    MapView, PipelineError, ResolveConflictResult, StaleNode, StatusReport, VaultService,
-    vault_ask_multi, vault_ask_registry, vault_search_readonly,
+    AskResult, CompileProgressSink, CompileResult, ConflictResolutionChoice, ConflictsReport,
+    IngestInput, LintReport, MapView, PipelineError, QueueActionReport, ResolveConflictResult,
+    StaleNode, StatusReport, VaultService, vault_ask_multi, vault_ask_registry,
+    vault_search_readonly,
 };
 use cairn_core::registry::Registry;
 use futures_util::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::Path as FsPath;
@@ -65,23 +67,52 @@ pub struct PipelineEvent {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub service: Arc<Mutex<VaultService>>,
+    pub service: Arc<VaultService>,
     pub token: String,
     pub events: broadcast::Sender<PipelineEvent>,
+    pub runs: Arc<Mutex<HashMap<String, CancelFlag>>>,
 }
 
 impl AppState {
     pub fn new(service: VaultService, token: impl Into<String>) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
-            service: Arc::new(Mutex::new(service)),
+            service: Arc::new(service),
             token: token.into(),
             events,
+            runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn emit(&self, event: PipelineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn register_run(&self, run_id: &str) -> CancelFlag {
+        let flag = CancelFlag::default();
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.insert(run_id.to_owned(), flag.clone());
+        }
+        flag
+    }
+
+    fn finish_run(&self, run_id: &str) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.remove(run_id);
+        }
+    }
+
+    fn cancel_run(&self, run_id: &str) -> bool {
+        match self.runs.lock() {
+            Ok(runs) => match runs.get(run_id) {
+                Some(flag) => {
+                    flag.store(true, Ordering::SeqCst);
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -135,6 +166,9 @@ impl From<PipelineError> for ApiError {
     fn from(error: PipelineError) -> Self {
         let status = match &error {
             PipelineError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            PipelineError::Vault(cairn_core::vault::VaultError::Domain(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             PipelineError::NotFound(_) | PipelineError::VaultNotFound { .. } => {
                 StatusCode::NOT_FOUND
             }
@@ -142,7 +176,8 @@ impl From<PipelineError> for ApiError {
                 git::GitError::NoRemote { .. }
                 | git::GitError::DirtyWorktree(_)
                 | git::GitError::NoCompileCommit
-                | git::GitError::RevertConflict { .. },
+                | git::GitError::RevertConflict { .. }
+                | git::GitError::MergeConflict { .. },
             ) => StatusCode::BAD_REQUEST,
             PipelineError::Llm(cairn_core::llm::LlmError::RateLimited { .. }) => {
                 StatusCode::TOO_MANY_REQUESTS
@@ -183,6 +218,19 @@ struct EdgeView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct LinkView {
+    node_id: String,
+    title: String,
+    rel: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MentionView {
+    node_id: String,
+    title: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct MapResponse {
     root: String,
     root_tokens: usize,
@@ -191,6 +239,8 @@ struct MapResponse {
     topics: Vec<TopicCard>,
     nodes: Vec<KnowledgeNode>,
     edges: Vec<EdgeView>,
+    backlinks: BTreeMap<String, Vec<LinkView>>,
+    unlinked_mentions: BTreeMap<String, Vec<MentionView>>,
     open_conflicts: usize,
     generated_at: u64,
 }
@@ -204,6 +254,7 @@ struct StatusResponse {
 
 #[derive(Clone, Debug, Serialize)]
 struct DiffSummary {
+    cancelled: bool,
     added: usize,
     updated: usize,
     superseded: usize,
@@ -410,6 +461,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/map", get(get_map))
         .route("/api/ingest", post(post_ingest))
         .route("/api/compile", post(post_compile))
+        .route("/api/compile/cancel", post(post_cancel_compile))
+        .route("/api/queue/retry", post(post_queue_retry))
+        .route("/api/queue/discard", post(post_queue_discard))
         .route("/api/search", get(get_search))
         .route("/api/ask", post(post_ask))
         .route("/api/sources/{id}/slice", get(get_source_slice))
@@ -420,6 +474,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/lint", get(get_lint))
         .route("/api/health", get(get_health))
         .route("/api/revert", post(post_revert))
+        .route("/api/recover", post(post_recover))
         .route("/api/events", get(get_events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
@@ -469,26 +524,15 @@ async fn favicon(State(_state): State<AppState>) -> Response {
     serve_asset("favicon.svg", "image/svg+xml", None).await
 }
 
-fn lock_service(
-    service: &Arc<Mutex<VaultService>>,
-) -> Result<std::sync::MutexGuard<'_, VaultService>, PipelineError> {
-    service
-        .lock()
-        .map_err(|_| PipelineError::InvalidArgument("vault service lock poisoned".to_owned()))
-}
-
 async fn run_blocking<T, F>(state: &AppState, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&VaultService) -> Result<T, PipelineError> + Send + 'static,
 {
     let service = state.service.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let guard = lock_service(&service)?;
-        f(&guard)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("blocking task failed: {error}")))?;
+    let joined = tokio::task::spawn_blocking(move || f(service.as_ref()))
+        .await
+        .map_err(|error| ApiError::internal(format!("blocking task failed: {error}")))?;
     joined.map_err(ApiError::from)
 }
 
@@ -517,6 +561,15 @@ fn truncate_chars(value: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn edge_rel_label(rel: &EdgeRel) -> &'static str {
+    match rel {
+        EdgeRel::Supports => "supports",
+        EdgeRel::Contradicts => "contradicts",
+        EdgeRel::RelatesTo => "relates_to",
+        EdgeRel::DependsOn => "depends_on",
+    }
 }
 
 fn build_map_response(
@@ -608,6 +661,66 @@ fn build_map_response(
         })
         .collect();
 
+    let mut backlinks: BTreeMap<String, Vec<LinkView>> = BTreeMap::new();
+    for node in &nodes {
+        if !visible(node) {
+            continue;
+        }
+        for link in &node.links {
+            let Some(target) = nodes_map.get(&link.target) else {
+                continue;
+            };
+            if !visible(target) {
+                continue;
+            }
+            let rel = edge_rel_label(&link.rel).to_owned();
+            let entry = backlinks.entry(target.id.as_str().to_owned()).or_default();
+            if !entry
+                .iter()
+                .any(|item| item.node_id == node.id.as_str() && item.rel == rel)
+            {
+                entry.push(LinkView {
+                    node_id: node.id.as_str().to_owned(),
+                    title: node.title.clone(),
+                    rel,
+                });
+            }
+        }
+    }
+    let mut unlinked_mentions: BTreeMap<String, Vec<MentionView>> = BTreeMap::new();
+    if let Some(selected) = topic {
+        for node in &nodes {
+            if !visible(node) || !node.topics.iter().any(|slug| slug.as_str() == selected) {
+                continue;
+            }
+            let text = format!("{} {}", node.summary, node.body).to_lowercase();
+            let mut mentions = Vec::new();
+            for other in &nodes {
+                if other.id == node.id || !visible(other) || other.title.chars().count() < 2 {
+                    continue;
+                }
+                if node.links.iter().any(|link| link.target == other.id) {
+                    continue;
+                }
+                let title_lower = other.title.to_lowercase();
+                if text.contains(&title_lower)
+                    && !mentions
+                        .iter()
+                        .any(|item: &MentionView| item.node_id == other.id.as_str())
+                {
+                    mentions.push(MentionView {
+                        node_id: other.id.as_str().to_owned(),
+                        title: other.title.clone(),
+                    });
+                }
+            }
+            mentions.truncate(8);
+            if !mentions.is_empty() {
+                unlinked_mentions.insert(node.id.as_str().to_owned(), mentions);
+            }
+        }
+    }
+
     Ok(MapResponse {
         root: view.root,
         root_tokens: view.root_tokens,
@@ -616,6 +729,8 @@ fn build_map_response(
         topics,
         nodes,
         edges,
+        backlinks,
+        unlinked_mentions,
         open_conflicts: conflicts.open.len(),
         generated_at: now_unix(),
     })
@@ -727,7 +842,6 @@ async fn post_ingest(
     let service = state.service.clone();
     let joined = tokio::task::spawn_blocking(
         move || -> Result<Vec<(SourceRecord, bool)>, PipelineError> {
-            let service = lock_service(&service)?;
             let mut records = Vec::new();
             for input in &inputs {
                 let record = service.vault_ingest(input)?;
@@ -776,7 +890,7 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|error| ApiError::bad_request(format!("invalid multipart body: {error}")))?;
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut text: Option<String> = None;
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
@@ -796,12 +910,7 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
                 .bytes()
                 .await
                 .map_err(|error| ApiError::bad_request(format!("failed to read file: {error}")))?;
-            let content = String::from_utf8(bytes.to_vec()).map_err(|_| {
-                ApiError::bad_request(format!(
-                    "uploaded file {uploaded_name} is not valid UTF-8 text"
-                ))
-            })?;
-            files.push((uploaded_name, content));
+            files.push((uploaded_name, bytes.to_vec()));
         } else if field_name == "text" || field_name == "content" {
             text =
                 Some(field.text().await.map_err(|error| {
@@ -824,9 +933,9 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
 
     let mut inputs = Vec::new();
     for (file_name, content) in files {
-        inputs.push(IngestInput::Text {
+        inputs.push(IngestInput::Bytes {
             name: file_name,
-            text: content,
+            bytes: content,
         });
     }
     if let Some(text) = text {
@@ -891,7 +1000,9 @@ fn summarize_compile(result: &CompileResult) -> DiffSummary {
         .iter()
         .filter_map(|batch| batch.error.clone())
         .collect();
-    let message = if result.batches.is_empty() {
+    let message = if result.cancelled {
+        "컴파일이 취소되었습니다.".to_owned()
+    } else if result.batches.is_empty() {
         "대기열이 비어 있어 컴파일할 원본이 없습니다.".to_owned()
     } else if !errors.is_empty() {
         errors.first().cloned().unwrap_or_default()
@@ -902,6 +1013,7 @@ fn summarize_compile(result: &CompileResult) -> DiffSummary {
         )
     };
     DiffSummary {
+        cancelled: result.cancelled,
         added,
         updated,
         superseded,
@@ -930,6 +1042,7 @@ async fn post_compile(
             .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?
     };
     let run_id = payload.run_id.unwrap_or_else(next_run_id);
+    let cancel = state.register_run(&run_id);
     state.emit_stage(
         &run_id,
         2,
@@ -941,12 +1054,25 @@ async fn post_compile(
     );
 
     let service = state.service.clone();
+    let progress_state = state.clone();
+    let progress_run_id = run_id.clone();
+    let progress: CompileProgressSink = Arc::new(move |event| {
+        progress_state.emit_stage(
+            &progress_run_id,
+            event.stage,
+            event.key,
+            event.label,
+            event.status,
+            event.message,
+            event.data,
+        );
+    });
     let joined = tokio::task::spawn_blocking(move || -> Result<CompileResult, PipelineError> {
-        let guard = lock_service(&service)?;
-        guard.vault_compile()
+        service.vault_compile_with_progress(cancel, Some(progress))
     })
     .await
     .map_err(|error| ApiError::internal(format!("compile task failed: {error}")));
+    state.finish_run(&run_id);
 
     let compile = match joined {
         Ok(Ok(result)) => result,
@@ -982,17 +1108,29 @@ async fn post_compile(
     };
 
     let summary = summarize_compile(&compile);
+    let has_errors = !summary.errors.is_empty() || compile.cancelled;
+    let first_error = summary.errors.first().cloned().unwrap_or_else(|| {
+        if compile.cancelled {
+            "컴파일이 취소되었습니다.".to_owned()
+        } else {
+            String::new()
+        }
+    });
     state.emit_stage(
         &run_id,
         2,
         "ai_patch_generation",
         "AI 패치 생성",
-        "done",
-        format!(
-            "{}개 배치 처리 · {}개 원본",
-            compile.batches.len(),
-            compile.compiled_sources.len()
-        ),
+        if has_errors { "error" } else { "done" },
+        if has_errors {
+            first_error.clone()
+        } else {
+            format!(
+                "{}개 배치 처리 · {}개 원본",
+                compile.batches.len(),
+                compile.compiled_sources.len()
+            )
+        },
         json!({
             "batches": compile.batches.len(),
             "compiled_sources": compile.compiled_sources.len(),
@@ -1003,11 +1141,15 @@ async fn post_compile(
         3,
         "commit_gate_validation",
         "커밋 게이트 검증",
-        "done",
-        format!(
-            "노드 {}개 생성 · {}개 갱신 · {}개 대체 · 모순 {}건",
-            summary.added, summary.updated, summary.superseded, summary.conflicts
-        ),
+        if has_errors { "error" } else { "done" },
+        if has_errors {
+            first_error.clone()
+        } else {
+            format!(
+                "노드 {}개 생성 · {}개 갱신 · {}개 대체 · 모순 {}건",
+                summary.added, summary.updated, summary.superseded, summary.conflicts
+            )
+        },
         json!({
             "added": summary.added,
             "updated": summary.updated,
@@ -1015,14 +1157,16 @@ async fn post_compile(
             "conflicts": summary.conflicts,
         }),
     );
-    let stage4_status = if compile.rate_limited || !summary.errors.is_empty() {
+    let stage4_status = if compile.rate_limited || compile.cancelled || has_errors {
         "error"
     } else {
         "done"
     };
-    let stage4_message = if compile.rate_limited {
+    let stage4_message = if compile.cancelled {
+        "컴파일이 취소되었습니다.".to_owned()
+    } else if compile.rate_limited {
         "구독 한도로 일부 배치가 대기 상태로 남았습니다.".to_owned()
-    } else if let Some(first_error) = summary.errors.first() {
+    } else if has_errors {
         first_error.clone()
     } else if let Some(commit) = &summary.commit {
         format!("커밋 {}", &commit[..commit.len().min(10)])
@@ -1055,6 +1199,70 @@ async fn post_compile(
         compile,
         summary,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelRequest {
+    run_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CancelResponse {
+    run_id: String,
+    cancelled: bool,
+}
+
+async fn post_cancel_compile(
+    State(state): State<AppState>,
+    Json(payload): Json<CancelRequest>,
+) -> Result<Json<CancelResponse>, ApiError> {
+    let run_id = payload.run_id.trim().to_owned();
+    if run_id.is_empty() {
+        return Err(ApiError::bad_request("run_id is required"));
+    }
+    let cancelled = state.cancel_run(&run_id);
+    Ok(Json(CancelResponse { run_id, cancelled }))
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueRetryRequest {
+    #[serde(default)]
+    source_id: Option<String>,
+}
+
+async fn post_queue_retry(
+    State(state): State<AppState>,
+    Json(payload): Json<QueueRetryRequest>,
+) -> Result<Json<QueueActionReport>, ApiError> {
+    let source_id = payload
+        .source_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let report = run_blocking(&state, move |service| {
+        service.retry_failed_sources(source_id.as_deref())
+    })
+    .await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueDiscardRequest {
+    source_id: String,
+}
+
+async fn post_queue_discard(
+    State(state): State<AppState>,
+    Json(payload): Json<QueueDiscardRequest>,
+) -> Result<Json<QueueActionReport>, ApiError> {
+    let source_id = payload.source_id.trim().to_owned();
+    if source_id.is_empty() {
+        return Err(ApiError::bad_request("source_id is required"));
+    }
+    let report = run_blocking(&state, move |service| {
+        service.discard_queue_source(&source_id)
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 async fn get_search(
@@ -1190,6 +1398,13 @@ async fn post_sync(State(state): State<AppState>) -> Result<Json<git::SyncReport
 
 async fn post_revert(State(state): State<AppState>) -> Result<Json<git::RevertReport>, ApiError> {
     let report = run_blocking(&state, |service| service.vault_revert()).await?;
+    Ok(Json(report))
+}
+
+async fn post_recover(
+    State(state): State<AppState>,
+) -> Result<Json<git::RecoveryReport>, ApiError> {
+    let report = run_blocking(&state, |service| service.vault_recover()).await?;
     Ok(Json(report))
 }
 

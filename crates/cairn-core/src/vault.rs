@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -181,6 +182,7 @@ pub struct VaultConfig {
     pub budgets: Budgets,
     pub git: GitConfig,
     pub llm: LlmConfig,
+    pub ingest: IngestConfig,
 }
 
 impl VaultConfig {
@@ -233,6 +235,7 @@ impl Default for VaultConfig {
             budgets: Budgets::default(),
             git: GitConfig::default(),
             llm: LlmConfig::default(),
+            ingest: IngestConfig::default(),
         }
     }
 }
@@ -297,6 +300,14 @@ impl Default for LlmConfig {
             pi_profile: "isolated".to_owned(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestConfig {
+    /// External executable that takes a raw document path as its only argument
+    /// and prints UTF-8 Markdown to stdout. Example: `markitdown`.
+    pub doc_converter: String,
 }
 
 pub struct Vault {
@@ -520,11 +531,6 @@ impl Vault {
             return self.read_source_record(&id);
         }
 
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            VaultError::Domain(ValidationError::InvalidSourceRecord(format!(
-                "source bytes are not valid UTF-8: {error}"
-            )))
-        })?;
         let extension = Path::new(original_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -533,11 +539,39 @@ impl Vault {
                 !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
             })
             .unwrap_or_else(|| "txt".to_owned());
-        let normalized = normalize_source_text(text);
-        let extracted = if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
-            extract_html_text(&normalized)
+        let raw_path = directory.join(format!("raw.{extension}"));
+        let is_binary_document =
+            matches!(extension.as_str(), "pdf" | "doc" | "docx" | "pptx" | "xlsx");
+        let extracted = if is_binary_document {
+            let converter = self.config.ingest.doc_converter.trim();
+            if converter.is_empty() {
+                return Err(VaultError::Domain(ValidationError::InvalidSourceRecord(
+                    format!(
+                        "binary document .{extension} requires a converter; set [ingest].doc_converter in vault.toml (for example \"markitdown\")"
+                    ),
+                )));
+            }
+            fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
+            atomic_write(&raw_path, bytes)?;
+            match convert_document(converter, &raw_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&directory);
+                    return Err(error);
+                }
+            }
         } else {
-            normalized
+            let text = std::str::from_utf8(bytes).map_err(|error| {
+                VaultError::Domain(ValidationError::InvalidSourceRecord(format!(
+                    "source bytes are not valid UTF-8: {error}"
+                )))
+            })?;
+            let normalized = normalize_source_text(text);
+            if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
+                extract_html_text(&normalized)
+            } else {
+                normalized
+            }
         };
         let record = SourceRecord {
             id: id.clone(),
@@ -550,7 +584,6 @@ impl Vault {
         record.validate()?;
 
         fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
-        let raw_path = directory.join(format!("raw.{}", record.extension));
         atomic_write(&raw_path, bytes)?;
         atomic_write(&directory.join("extracted.txt"), extracted.as_bytes())?;
         let meta = serde_json::to_string_pretty(&record).map_err(|error| VaultError::Parse {
@@ -745,6 +778,41 @@ const HTML_BLOCK_TAGS: &[&str] = &[
     "tr",
     "ul",
 ];
+
+fn convert_document(converter: &str, raw_path: &Path) -> Result<String, VaultError> {
+    let output = Command::new(converter)
+        .arg(raw_path)
+        .output()
+        .map_err(|error| {
+            VaultError::Domain(ValidationError::InvalidSourceRecord(format!(
+                "failed to run document converter {converter}: {error}"
+            )))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(VaultError::Domain(ValidationError::InvalidSourceRecord(
+            format!(
+                "document converter {converter} failed for {}: {}",
+                raw_path.display(),
+                stderr.trim()
+            ),
+        )));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|error| {
+        VaultError::Domain(ValidationError::InvalidSourceRecord(format!(
+            "document converter {converter} returned non UTF-8 output: {error}"
+        )))
+    })?;
+    if text.trim().is_empty() {
+        return Err(VaultError::Domain(ValidationError::InvalidSourceRecord(
+            format!(
+                "document converter {converter} returned empty text for {}",
+                raw_path.display()
+            ),
+        )));
+    }
+    Ok(normalize_source_text(&text))
+}
 
 fn extract_html_text(input: &str) -> String {
     let mut collected = String::new();

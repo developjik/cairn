@@ -264,7 +264,7 @@ fn sync_resolves_map_only_conflict_and_preserves_both_nodes() {
 }
 
 #[test]
-fn node_conflict_aborts_rebase_and_leaves_clean_worktree() {
+fn node_conflict_resolves_to_newer_updated_node() {
     let pair = setup_pair();
     let vault_a = Vault::init(&pair.clone_a, "pair-vault").expect("open clone-a");
     let vault_b = Vault::init(&pair.clone_b, "pair-vault").expect("open clone-b");
@@ -298,37 +298,68 @@ fn node_conflict_aborts_rebase_and_leaves_clean_worktree() {
     )
     .expect("commit B");
     assert!(commit_b.committed);
-    let head_before = git::head_commit(&pair.clone_b).expect("head before conflict");
+    let report = git::sync(&vault_b).expect("sync resolves node conflict");
 
-    let report = git::sync(&vault_b).expect("sync reports conflict");
-
-    assert_eq!(report.outcome, SyncOutcome::ConflictAborted);
-    assert!(!report.rebased);
-    assert!(!report.pushed);
+    assert_eq!(report.outcome, SyncOutcome::NodeConflictsResolved);
+    assert!(report.rebased);
+    assert!(report.pushed);
     assert!(report.worktree_clean);
-    assert!(report.index.is_none());
-    assert!(report.resolved_map_conflicts.is_empty());
+    assert!(report.index.is_some());
     let conflicting_node = format!("nodes/{shared_id}.md");
     assert!(
         report
-            .conflict_files
+            .resolved_node_conflicts
             .iter()
             .any(|path| path == &conflicting_node),
-        "conflict files: {:?}",
-        report.conflict_files
+        "resolved node conflicts: {:?}",
+        report.resolved_node_conflicts
     );
-    assert_eq!(
-        git::head_commit(&pair.clone_b).expect("head after abort"),
-        head_before
-    );
+    assert!(report.conflict_files.is_empty());
     assert_eq!(
         git::porcelain_status(&pair.clone_b).expect("clone-b status"),
         ""
     );
-    let restored = vault_b
-        .read_node(&shared_id)
-        .expect("read restored local node");
+    let restored = vault_b.read_node(&shared_id).expect("read resolved node");
     assert_eq!(restored.title, "동일 노드 B");
+    validate_maps(&vault_b).expect("maps rebuilt after node resolution");
+}
+
+#[test]
+fn conflict_json_conflict_prefers_resolved_record() {
+    let pair = setup_pair();
+    let vault_a = Vault::init(&pair.clone_a, "pair-vault").expect("open clone-a");
+    let vault_b = Vault::init(&pair.clone_b, "pair-vault").expect("open clone-b");
+    let rel = "conflicts/01ARZ3NDEKTSV4RRFFQ69G5FAV.json";
+    let base_a = vault_a.root().join(rel);
+    let base_b = vault_b.root().join(rel);
+    fs::create_dir_all(base_a.parent().expect("a parent")).expect("mkdir a");
+    fs::create_dir_all(base_b.parent().expect("b parent")).expect("mkdir b");
+    fs::write(
+        &base_a,
+        r#"{"claim_a":"A","claim_b":"B","resolution":{"resolved_at":10}}"#,
+    )
+    .expect("write a");
+    git::auto_commit(&vault_a, &CommitBatch::new("conflict A")).expect("commit a");
+    git::sync(&vault_a).expect("sync a");
+
+    fs::write(
+        &base_b,
+        r#"{"claim_a":"A","claim_b":"B","resolution":{"resolved_at":20}}"#,
+    )
+    .expect("write b");
+    git::auto_commit(&vault_b, &CommitBatch::new("conflict B")).expect("commit b");
+    let report = git::sync(&vault_b).expect("sync b resolves conflict");
+    assert_eq!(report.outcome, SyncOutcome::NodeConflictsResolved);
+    assert!(
+        report
+            .resolved_conflict_files
+            .iter()
+            .any(|path| path == rel)
+    );
+    assert!(report.resolved_map_conflicts.is_empty());
+    assert!(report.worktree_clean);
+    let text = fs::read_to_string(&base_b).expect("read resolved conflict");
+    assert!(text.contains("\"resolved_at\":20"), "resolved text: {text}");
 }
 
 #[test]
