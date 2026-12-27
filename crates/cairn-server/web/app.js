@@ -1,10 +1,8 @@
 (() => {
   'use strict';
 
-  const CAIRN_TOKEN =
-    (window.CAIRN_TOKEN && !String(window.CAIRN_TOKEN).includes('__CAIRN')
-      ? window.CAIRN_TOKEN
-      : new URLSearchParams(location.search).get('token')) || '';
+  const bootstrapToken =
+    new URLSearchParams(location.hash.replace(/^#/, '')).get('token') || '';
 
   const state = {
     tab: 'map',
@@ -77,15 +75,27 @@
     setTimeout(() => node.remove(), 3600);
   }
 
+  async function establishSession() {
+    if (!bootstrapToken) return;
+    const response = await fetch('/api/session', {
+      method: 'POST',
+      headers: { 'X-Cairn-Token': bootstrapToken },
+      credentials: 'same-origin',
+    });
+    if (!response.ok) {
+      throw new Error(`세션을 만들지 못했습니다. (HTTP ${response.status})`);
+    }
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
+  }
+
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
-    headers.set('X-Cairn-Token', CAIRN_TOKEN);
     let body = options.body;
     if (body && !(body instanceof FormData) && typeof body !== 'string') {
       body = JSON.stringify(body);
       headers.set('Content-Type', 'application/json');
     }
-    const response = await fetch(path, { ...options, headers, body });
+    const response = await fetch(path, { ...options, headers, body, credentials: 'same-origin' });
     const text = await response.text();
     let data = null;
     if (text) {
@@ -711,7 +721,7 @@
 
   function connectEvents() {
     const pill = $('#sse-pill');
-    const source = new EventSource(`/api/events?token=${encodeURIComponent(CAIRN_TOKEN)}`);
+    const source = new EventSource('/api/events');
     state.sse = source;
     source.onopen = () => {
       if (!pill) return;
@@ -1541,6 +1551,11 @@
   }
 
   async function init() {
+    try {
+      await establishSession();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
     bindEvents();
     connectEvents();
     const hash = location.hash.replace('#', '');

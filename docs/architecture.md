@@ -377,7 +377,7 @@ pub trait LlmProvider: Send + Sync {
 | 저장소 동기화 | `cairn sync` | `kb_sync` | `POST /api/sync` |
 
 보안 경계는 아래 규칙을 고정한다.
-- HTTP 서버는 `127.0.0.1` 루프백에만 바인딩하고 실행 시 생성한 세션 토큰(`X-Cairn-Token`)으로 로컬 브라우저 외 무단 요청을 차단한다. 모든 응답에 CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` 헤더를 붙인다.
+- HTTP 서버는 `127.0.0.1` 루프백에만 바인딩하고 실행 시 생성한 세션 토큰으로 `/api/*` 요청을 보호한다. 브라우저는 URL fragment(`#token=...`)로 받은 토큰을 `POST /api/session`에서 HttpOnly·SameSite=Strict 쿠키로 교환하고 fragment를 즉시 제거한다. 쿼리 문자열 토큰은 인증에 사용하지 않으며, CLI는 `X-Cairn-Token` 헤더를 사용한다. 모든 응답에 CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` 헤더를 붙인다.
 - HTTP 원본 수집은 텍스트, 멀티파트 업로드, 공개 `http(s)` URL만 허용한다. 임의 로컬 경로 수집 API는 두지 않으며, URL 수집은 루프백·사설망·링크 로컬·문서/브로드캐스트 주소를 해석 단계와 리다이렉트마다 차단한다. CLI는 로컬 파일을 직접 읽어 텍스트로 전송한다.
 - 레지스트리에 `read_only`로 등록된 Vault는 MCP 도구뿐 아니라 `VaultService`의 모든 변경 연산과 정원사 루프에서도 거부한다.
 - `cairn mcp`는 stdio 전송을 쓰며, 읽기 전용 플래그(`--read-only`)를 켜면 `kb_map`, `kb_search`, `kb_ask`, `kb_source_slice`만 노출한다.

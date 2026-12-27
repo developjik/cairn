@@ -348,7 +348,7 @@ async fn missing_or_invalid_token_returns_401_for_all_endpoints() {
     let app = server::router(state);
 
     let cases: Vec<(Method, &str, Option<String>, Option<&str>)> = vec![
-        (Method::GET, "/", None, None),
+        (Method::POST, "/api/session", None, None),
         (Method::GET, "/api/map", None, None),
         (
             Method::POST,
@@ -413,16 +413,8 @@ async fn missing_or_invalid_token_returns_401_for_all_endpoints() {
         );
     }
 
-    // Query token is accepted for the initial page and asset bootstrapping.
-    let index = send(
-        &app,
-        Method::GET,
-        &format!("/?token={TOKEN}"),
-        None,
-        None,
-        None,
-    )
-    .await;
+    // Static shell and assets are public and carry no session token.
+    let index = send(&app, Method::GET, "/", None, None, None).await;
     assert_eq!(index.status(), StatusCode::OK);
     let headers = index.headers();
     assert!(
@@ -443,27 +435,57 @@ async fn missing_or_invalid_token_returns_401_for_all_endpoints() {
     );
     let html = body_text(index).await;
     assert!(html.contains("Cairn"));
-    assert!(html.contains(&format!("window.CAIRN_TOKEN = \"{TOKEN}\"")));
-    let css = send(
+    assert!(!html.contains("__CAIRN_TOKEN__"));
+    assert!(!html.contains("window.CAIRN_TOKEN"));
+    for asset in ["/styles.css", "/app.js", "/favicon.svg"] {
+        let response = send(&app, Method::GET, asset, None, None, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "asset {asset}");
+    }
+
+    // Query-string tokens are not accepted for API authentication.
+    let query_attempt = send(
         &app,
         Method::GET,
-        &format!("/styles.css?token={TOKEN}"),
+        &format!("/api/status?token={TOKEN}"),
         None,
         None,
         None,
     )
     .await;
-    assert_eq!(css.status(), StatusCode::OK);
-    let js = send(
-        &app,
-        Method::GET,
-        &format!("/app.js?token={TOKEN}"),
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(js.status(), StatusCode::OK);
+    assert_eq!(query_attempt.status(), StatusCode::UNAUTHORIZED);
+
+    // Header token can exchange for an HttpOnly session cookie.
+    let session = send(&app, Method::POST, "/api/session", Some(TOKEN), None, None).await;
+    assert_eq!(session.status(), StatusCode::OK);
+    let set_cookie = session
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("set-cookie header")
+        .to_owned();
+    assert!(set_cookie.contains("HttpOnly"), "cookie: {set_cookie}");
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "cookie: {set_cookie}"
+    );
+    assert!(set_cookie.contains("Path=/"), "cookie: {set_cookie}");
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    let cookie_request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/status")
+        .header(header::COOKIE, cookie_pair)
+        .body(Body::empty())
+        .expect("cookie request");
+    let cookie_response = app
+        .clone()
+        .oneshot(cookie_request)
+        .await
+        .expect("cookie oneshot");
+    assert_eq!(cookie_response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -825,15 +847,7 @@ async fn conflicts_resolve_and_sse_emits_four_stage_events() {
     let app = server::router(state);
 
     // Open the SSE stream before triggering ingest + compile.
-    let sse_response = send(
-        &app,
-        Method::GET,
-        &format!("/api/events?token={TOKEN}"),
-        None,
-        None,
-        None,
-    )
-    .await;
+    let sse_response = send(&app, Method::GET, "/api/events", Some(TOKEN), None, None).await;
     assert_eq!(sse_response.status(), StatusCode::OK);
     let mut stream = sse_response.into_body().into_data_stream();
 
@@ -1024,8 +1038,11 @@ fn cairnd_starts_loopback_server_and_prints_token_url() {
         url.starts_with("http://127.0.0.1:"),
         "unexpected url: {url}"
     );
-    let (base, query) = url.split_once("/?").expect("url query");
-    let token = query.strip_prefix("token=").expect("token param");
+    assert!(
+        !url.contains("?token="),
+        "session token must not be in a query string: {url}"
+    );
+    let (base, token) = url.split_once("/#token=").expect("url fragment");
     let port: u16 = base
         .rsplit(':')
         .next()
@@ -1033,10 +1050,20 @@ fn cairnd_starts_loopback_server_and_prints_token_url() {
         .parse()
         .expect("port number");
 
-    let response = http_get(port, &format!("/api/status?token={token}"));
+    let index = http_get(port, "/");
     assert!(
-        response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"),
-        "status response: {response}"
+        index.starts_with("HTTP/1.1 200") || index.starts_with("HTTP/1.0 200"),
+        "index response: {index}"
+    );
+    let query_attempt = http_get(port, &format!("/api/status?token={token}"));
+    assert!(
+        query_attempt.starts_with("HTTP/1.1 401") || query_attempt.starts_with("HTTP/1.0 401"),
+        "query token must be rejected: {query_attempt}"
+    );
+    let authorized = http_get_with_header(port, "/api/status", &format!("X-Cairn-Token: {token}"));
+    assert!(
+        authorized.starts_with("HTTP/1.1 200") || authorized.starts_with("HTTP/1.0 200"),
+        "status response: {authorized}"
     );
     let unauthorized = http_get(port, "/api/status");
     assert!(
@@ -1102,9 +1129,21 @@ async fn multipart_upload_rejects_non_utf8_and_allows_large_text() {
 }
 
 fn http_get(port: u16, path: &str) -> String {
+    http_get_with_optional_header(port, path, None)
+}
+
+fn http_get_with_header(port: u16, path: &str, header_line: &str) -> String {
+    http_get_with_optional_header(port, path, Some(header_line))
+}
+
+fn http_get_with_optional_header(port: u16, path: &str, header_line: Option<&str>) -> String {
     use std::net::TcpStream;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let extra = header_line
+        .map(|line| format!("{line}\r\n"))
+        .unwrap_or_default();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n");
     stream.write_all(request.as_bytes()).expect("write request");
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read response");

@@ -326,15 +326,15 @@ fn parse_startup_line(line: &str) -> Result<(String, String), PipelineError> {
             "unexpected cairnd startup line: {line:?}"
         )));
     }
-    let (base, query) = line.split_once("/?").ok_or_else(|| {
-        PipelineError::InvalidArgument(format!("cairnd URL has no token query: {line:?}"))
+    let (base, fragment) = line.split_once("/#token=").ok_or_else(|| {
+        PipelineError::InvalidArgument(format!("cairnd URL has no token fragment: {line:?}"))
     })?;
-    let token = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("token="))
-        .ok_or_else(|| {
-            PipelineError::InvalidArgument(format!("cairnd URL has no token: {line:?}"))
-        })?;
+    let token = fragment.split('&').next().unwrap_or(fragment).trim();
+    if token.is_empty() {
+        return Err(PipelineError::InvalidArgument(format!(
+            "cairnd URL has no token: {line:?}"
+        )));
+    }
     Ok((base.to_owned(), token.to_owned()))
 }
 

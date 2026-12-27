@@ -1,9 +1,10 @@
 //! Local loopback HTTP/SSE server for Cairn.
 //!
-//! The server binds `127.0.0.1` only, requires a per-run session token on every
-//! request (`X-Cairn-Token` header or `token` query parameter), serves the embedded
-//! static UI, and exposes the eight vault operations over JSON plus a pipeline
-//! event stream.
+//! The server binds `127.0.0.1` only, serves the embedded static UI, and protects
+//! `/api/*` with a per-run session token carried by the `X-Cairn-Token` header, the
+//! `cairn_session` HttpOnly cookie, or both. The browser bootstraps the cookie from
+//! a URL fragment, so the token is never sent in a query string or HTTP request
+//! line.
 
 use axum::body::Body;
 use axum::extract::multipart::Multipart;
@@ -379,36 +380,6 @@ pub fn generate_token() -> String {
     token
 }
 
-fn query_param(uri: &str, name: &str) -> Option<String> {
-    let (_, query) = uri.split_once('?')?;
-    for pair in query.split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == name {
-            return Some(percent_decode(value));
-        }
-    }
-    None
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -434,19 +405,31 @@ async fn security_headers(request: Request, next: Next) -> Response {
 }
 
 async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if !request.uri().path().starts_with("/api/") {
+        return next.run(request).await;
+    }
     let header_ok = request
         .headers()
         .get("x-cairn-token")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value == state.token);
-    let query_ok =
-        query_param(&request.uri().to_string(), "token").is_some_and(|value| value == state.token);
-    if header_ok || query_ok {
+    let cookie_ok = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|cookies| {
+            cookies.split(';').any(|pair| {
+                pair.trim()
+                    .strip_prefix("cairn_session=")
+                    .is_some_and(|value| value == state.token)
+            })
+        });
+    if header_ok || cookie_ok {
         next.run(request).await
     } else {
         (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized: missing or invalid X-Cairn-Token" })),
+            Json(json!({ "error": "unauthorized: missing or invalid Cairn session" })),
         )
             .into_response()
     }
@@ -458,6 +441,7 @@ pub fn router(state: AppState) -> Router {
         .route("/styles.css", get(styles))
         .route("/app.js", get(app_js))
         .route("/favicon.svg", get(favicon))
+        .route("/api/session", post(post_session))
         .route("/api/map", get(get_map))
         .route("/api/ingest", post(post_ingest))
         .route("/api/compile", post(post_compile))
@@ -482,7 +466,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn serve_asset(name: &str, content_type: &'static str, token: Option<&str>) -> Response {
+async fn serve_asset(name: &str, content_type: &'static str) -> Response {
     let Some(file) = Assets::get(name) else {
         return (
             StatusCode::NOT_FOUND,
@@ -490,38 +474,44 @@ async fn serve_asset(name: &str, content_type: &'static str, token: Option<&str>
         )
             .into_response();
     };
-    let mut bytes = file.data.into_owned();
-    if let Some(token) = token {
-        let text = String::from_utf8_lossy(&bytes).replace("__CAIRN_TOKEN__", token);
-        bytes = text.into_bytes();
-    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(bytes))
+        .body(Body::from(file.data.into_owned()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn index(State(state): State<AppState>) -> Response {
-    serve_asset("index.html", "text/html; charset=utf-8", Some(&state.token)).await
+async fn index() -> Response {
+    serve_asset("index.html", "text/html; charset=utf-8").await
 }
 
-async fn styles(State(state): State<AppState>) -> Response {
-    serve_asset("styles.css", "text/css; charset=utf-8", Some(&state.token)).await
+async fn styles() -> Response {
+    serve_asset("styles.css", "text/css; charset=utf-8").await
 }
 
-async fn app_js(State(state): State<AppState>) -> Response {
-    serve_asset(
-        "app.js",
-        "text/javascript; charset=utf-8",
-        Some(&state.token),
-    )
-    .await
+async fn app_js() -> Response {
+    serve_asset("app.js", "text/javascript; charset=utf-8").await
 }
 
-async fn favicon(State(_state): State<AppState>) -> Response {
-    serve_asset("favicon.svg", "image/svg+xml", None).await
+async fn favicon() -> Response {
+    serve_asset("favicon.svg", "image/svg+xml").await
+}
+
+async fn post_session(State(state): State<AppState>) -> Response {
+    let mut response = Json(json!({ "ok": true })).into_response();
+    let cookie = format!(
+        "cairn_session={}; HttpOnly; SameSite=Strict; Path=/",
+        state.token
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn run_blocking<T, F>(state: &AppState, f: F) -> Result<T, ApiError>
@@ -1442,7 +1432,7 @@ pub async fn serve(service: VaultService, port: u16, open_browser: bool) -> Resu
         .local_addr()
         .map_err(|error| format!("failed to read local address: {error}"))?
         .port();
-    let url = format!("http://127.0.0.1:{actual_port}/?token={token}");
+    let url = format!("http://127.0.0.1:{actual_port}/#token={token}");
     println!("{url}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
