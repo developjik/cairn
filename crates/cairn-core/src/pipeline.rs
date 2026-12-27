@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::gate::{self, GateError};
 use crate::git::{self, CommitBatch, GitError};
-use crate::index::{self, IndexError, SearchHit, SearchIndex};
+use crate::index::{self, IndexError, SearchHit, SearchIndex, strip_josa};
 use crate::llm::{
     CancelFlag, CliKind, CliProvider, FallbackProvider, LlmError, LlmProvider, LlmRequest, Ollama,
     OpenAiCompatible, PiProvider, extract_json, is_cancelled,
@@ -371,6 +371,13 @@ pub struct QueueEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueActionReport {
+    pub affected: Vec<SourceId>,
+    pub pending_queue: usize,
+    pub failed_queue: Vec<QueueEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct QueueFile {
     #[serde(default = "queue_schema_version")]
     schema_version: u32,
@@ -638,6 +645,76 @@ impl VaultService {
             entry.source_id == *source_id
                 && (entry.status == QueueStatus::Pending || entry.attempts < MAX_COMPILE_ATTEMPTS)
         }))
+    }
+
+    pub fn retry_failed_sources(
+        &self,
+        source_id: Option<&str>,
+    ) -> Result<QueueActionReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        let mut queue = self.load_queue()?;
+        let target = match source_id {
+            Some(raw) => Some(
+                SourceId::parse(raw.trim())
+                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut affected = Vec::new();
+        for entry in &mut queue.entries {
+            if entry.status != QueueStatus::Failed {
+                continue;
+            }
+            if target.as_ref().is_some_and(|id| entry.source_id != *id) {
+                continue;
+            }
+            entry.status = QueueStatus::Pending;
+            entry.attempts = 0;
+            entry.last_error = None;
+            affected.push(entry.source_id.clone());
+        }
+        if affected.is_empty()
+            && let Some(id) = target
+        {
+            return Err(PipelineError::NotFound(format!("failed queue source {id}")));
+        }
+        if !affected.is_empty() {
+            self.save_queue(&queue)?;
+        }
+        Ok(self.queue_action_report(&queue, affected))
+    }
+
+    pub fn discard_queue_source(
+        &self,
+        source_id: &str,
+    ) -> Result<QueueActionReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        let id = SourceId::parse(source_id.trim())
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let mut queue = self.load_queue()?;
+        let before = queue.entries.len();
+        queue.entries.retain(|entry| entry.source_id != id);
+        if queue.entries.len() == before {
+            return Err(PipelineError::NotFound(format!("queue source {id}")));
+        }
+        self.save_queue(&queue)?;
+        Ok(self.queue_action_report(&queue, vec![id]))
+    }
+
+    fn queue_action_report(&self, queue: &QueueFile, affected: Vec<SourceId>) -> QueueActionReport {
+        let failed_queue = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.status == QueueStatus::Failed)
+            .cloned()
+            .collect();
+        QueueActionReport {
+            affected,
+            pending_queue: queue.entries.len(),
+            failed_queue,
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1809,6 +1886,35 @@ fn build_batches(
     batches
 }
 
+fn lexical_tokens(text: &str) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    for raw in text.split(|ch: char| !ch.is_alphanumeric()) {
+        let lowered = raw.to_lowercase();
+        if lowered.chars().count() < 2 {
+            continue;
+        }
+        let stripped = strip_josa(&lowered);
+        let base = if stripped.chars().count() >= 2 {
+            stripped.clone()
+        } else {
+            lowered.clone()
+        };
+        tokens.insert(lowered);
+        tokens.insert(base.clone());
+        if base.chars().any(is_hangul) {
+            let chars: Vec<char> = base.chars().collect();
+            for window in chars.windows(2) {
+                tokens.insert(window.iter().collect::<String>());
+            }
+        }
+    }
+    tokens
+}
+
+fn is_hangul(ch: char) -> bool {
+    matches!(ch, '\u{AC00}'..='\u{D7A3}')
+}
+
 fn compile_context(
     vault: &Vault,
     source_texts: &[String],
@@ -1818,15 +1924,10 @@ fn compile_context(
         return Ok(Vec::new());
     }
     let nodes = vault.read_nodes()?;
-    let mut tokens = BTreeSet::new();
-    for text in source_texts {
-        for token in text.split(|ch: char| !ch.is_alphanumeric()) {
-            let lowered = token.to_lowercase();
-            if lowered.chars().count() >= 2 {
-                tokens.insert(lowered);
-            }
-        }
-    }
+    let source_tokens: BTreeSet<String> = source_texts
+        .iter()
+        .flat_map(|text| lexical_tokens(text))
+        .collect();
     let mut scored: Vec<(usize, u64, NodeId, crate::domain::KnowledgeNode)> = Vec::new();
     for node in nodes.values() {
         if !matches!(
@@ -1846,10 +1947,8 @@ fn compile_context(
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let score = tokens
-            .iter()
-            .filter(|token| haystack.to_lowercase().contains(token.as_str()))
-            .count();
+        let haystack_tokens = lexical_tokens(&haystack);
+        let score = source_tokens.intersection(&haystack_tokens).count();
         scored.push((score, node.updated_at, node.id.clone(), node.clone()));
     }
     scored.sort_by(|left, right| {
@@ -3293,6 +3392,14 @@ fn url_file_name(url: &str, content_type: &str) -> String {
         "json"
     } else if content_type.contains("markdown") {
         "md"
+    } else if content_type.contains("pdf") {
+        "pdf"
+    } else if content_type.contains("wordprocessingml") || content_type.contains("msword") {
+        "docx"
+    } else if content_type.contains("presentationml") {
+        "pptx"
+    } else if content_type.contains("spreadsheetml") {
+        "xlsx"
     } else {
         "txt"
     };
@@ -3314,7 +3421,55 @@ fn url_file_name(url: &str, content_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_map_topics, url_file_name};
+    use super::{compile_context, parse_map_topics, url_file_name};
+    use crate::domain::{
+        CitationAnchor, Confidence, ExcerptHash, KnowledgeNode, NodeId, NodeKind, NodeStatus,
+        SourceId, TopicSlug,
+    };
+    use crate::vault::Vault;
+    use std::fs;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn test_vault(name: &str) -> (std::path::PathBuf, Vault) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cairn-pipeline-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault = Vault::init(&root, name).expect("init vault");
+        (root, vault)
+    }
+
+    fn context_node(
+        source_id: &SourceId,
+        title: &str,
+        summary: &str,
+        topic: &str,
+        updated_at: u64,
+    ) -> KnowledgeNode {
+        KnowledgeNode {
+            id: NodeId::new(),
+            kind: NodeKind::Decision,
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            status: NodeStatus::Active,
+            confidence: Confidence::High,
+            valid_until: None,
+            topics: vec![TopicSlug::parse(topic).expect("topic")],
+            entities: Vec::new(),
+            citations: vec![CitationAnchor {
+                source_id: source_id.clone(),
+                anchor: "L1".to_owned(),
+                excerpt_hash: ExcerptHash::from_bytes(b"context"),
+            }],
+            links: Vec::new(),
+            body: summary.to_owned(),
+            updated_at,
+        }
+    }
 
     #[test]
     fn url_file_name_treats_html_content_type_as_html() {
@@ -3329,6 +3484,10 @@ mod tests {
         assert_eq!(
             url_file_name("https://example.com/data", "application/json"),
             "data.json"
+        );
+        assert_eq!(
+            url_file_name("https://example.com/download", "application/pdf"),
+            "download.pdf"
         );
     }
 
@@ -3346,5 +3505,74 @@ mod tests {
         );
         let detailed = "# Knowledge Map\n\n## topic-00\n\n- node\n";
         assert_eq!(parse_map_topics(Some(detailed)), vec!["topic-00"]);
+    }
+
+    #[test]
+    fn compile_context_matches_korean_particles() {
+        let (root, vault) = test_vault("context-korean");
+        let source = vault
+            .ingest_source("base.md", b"# base\n\nbase text\n", 1)
+            .expect("ingest");
+        vault
+            .write_node(&context_node(
+                &source.id,
+                "예약 결제 정책",
+                "예약을 처리할 때 재고를 확인한다.",
+                "reservation-policy",
+                10,
+            ))
+            .expect("write relevant node");
+        vault
+            .write_node(&context_node(
+                &source.id,
+                "디자인 가이드",
+                "버튼 색상과 간격을 정한다.",
+                "design-guide",
+                20,
+            ))
+            .expect("write unrelated node");
+
+        let context = compile_context(&vault, &["예약은 재고가 부족하면 거절한다".to_owned()], 1)
+            .expect("compile context");
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].title, "예약 결제 정책");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bench_compile_context_1000_nodes() {
+        let (root, vault) = test_vault("context-bench");
+        let source = vault
+            .ingest_source("base.md", b"# base\n\nbase text\n", 1)
+            .expect("ingest");
+        for index in 0..1000_u64 {
+            let node = context_node(
+                &source.id,
+                &format!("주제 {index} 예약 정책"),
+                &format!("재고 예약 처리 조항 {index}"),
+                &format!("topic-{:02}", index % 20),
+                index + 1,
+            );
+            vault.write_node(&node).expect("write benchmark node");
+        }
+        let start = Instant::now();
+        let context = compile_context(
+            &vault,
+            &["예약은 재고가 부족하면 주문 전체를 거절한다".to_owned()],
+            15,
+        )
+        .expect("compile context benchmark");
+        let elapsed = start.elapsed();
+        println!(
+            "bench_compile_context_1000_nodes elapsed_ms={:.2} selected={} limit_ms=500",
+            elapsed.as_secs_f64() * 1000.0,
+            context.len()
+        );
+        assert_eq!(context.len(), 15);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "compile_context took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

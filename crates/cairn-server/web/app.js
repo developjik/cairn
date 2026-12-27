@@ -196,6 +196,7 @@
     if (vaultName) vaultName.textContent = status.name || status.vault;
     renderStatusBar(status);
     renderHealth(status);
+    renderFailedQueue(status);
     return status;
   }
 
@@ -891,9 +892,12 @@
       if ((summary.conflicts || 0) > 0 || state.tab === 'review') {
         loadConflicts().catch(() => {});
       }
+      return response;
     } catch (error) {
       setStage(2, 'error', error.message);
       showIngestError(error.message);
+      toast(error.message, 'error');
+      return null;
     } finally {
       setCompiling(false);
     }
@@ -1181,6 +1185,69 @@
   /* Review & Health                                                    */
   /* ------------------------------------------------------------------ */
 
+  function renderFailedQueue(status) {
+    const root = $('#failed-queue-list');
+    const count = $('#failed-queue-count');
+    if (!root) return;
+    const failed = (status && status.failed_queue) || [];
+    if (count) {
+      count.textContent = String(failed.length);
+      count.classList.toggle('has-open', failed.length > 0);
+    }
+    if (!failed.length) {
+      root.innerHTML = '';
+      return;
+    }
+    root.innerHTML = failed
+      .map((entry) => `
+        <div class="panel failed-queue-item" data-source-id="${esc(entry.source_id)}" data-testid="failed-queue-item">
+          <div class="failed-queue-head">
+            <span><strong>${esc(shortId(entry.source_id))}</strong></span>
+            <span class="muted small">시도 ${entry.attempts}회 · ${esc(fmtRelative(entry.enqueued_at))}</span>
+          </div>
+          <p class="failed-queue-error">${esc(entry.last_error || '알 수 없는 오류')}</p>
+          <div class="actions">
+            <button class="btn small" data-queue-action="retry" type="button">다시 시도</button>
+            <button class="btn ghost small" data-queue-action="discard" type="button">건너뛰기</button>
+          </div>
+        </div>`)
+      .join('');
+  }
+
+  async function handleQueueAction(action, sourceId, button) {
+    if (!sourceId) return;
+    if (button) button.disabled = true;
+    try {
+      if (action === 'retry') {
+        const report = await api('/api/queue/retry', {
+          method: 'POST',
+          body: { source_id: sourceId },
+        });
+        if (!report.affected || !report.affected.length) {
+          toast('다시 시도할 실패 항목이 없습니다.', 'error');
+          return;
+        }
+        const response = await compileNow(newRunId());
+        if (response) {
+          toast(response.summary?.message || '재시도 컴파일을 마쳤습니다.');
+        } else {
+          await loadStatus();
+        }
+      } else {
+        const report = await api('/api/queue/discard', {
+          method: 'POST',
+          body: { source_id: sourceId },
+        });
+        toast(`큐에서 제거했습니다 (${report.affected?.length || 0}건)`);
+        await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   async function loadConflicts() {
     const data = await api('/api/conflicts');
     state.conflicts = data;
@@ -1399,6 +1466,12 @@
       }
     });
     $('#sync-button')?.addEventListener('click', syncVault);
+    $('#failed-queue-list')?.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-queue-action]');
+      if (!button) return;
+      const item = button.closest('[data-source-id]');
+      handleQueueAction(button.dataset.queueAction, item?.dataset.sourceId, button);
+    });
     $('#conflicts-list')?.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-choice]');
       if (!button) return;

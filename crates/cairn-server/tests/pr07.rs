@@ -1234,3 +1234,116 @@ async fn compile_cancel_keeps_source_pending_and_reads_are_not_blocked() {
         0
     );
 }
+
+#[tokio::test]
+async fn queue_retry_and_discard_endpoints_manage_failed_sources() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, |_index, req| {
+        let blocks = source_blocks(&req.user_prompt);
+        if blocks
+            .iter()
+            .any(|(_, content)| content.to_lowercase().contains("bad"))
+        {
+            Ok("not json at all".to_owned())
+        } else {
+            patch_for_prompt(req)
+        }
+    });
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let ingest = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            Some(TOKEN),
+            Some(json_body(
+                json!({"name": "bad.md", "text": "# 나쁜 문서\n\nbad\n"}),
+            )),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(ingest.0, StatusCode::OK);
+    let source_id = ingest.1["sources"][0]["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned();
+
+    let compile =
+        json_response(send(&app, Method::POST, "/api/compile", Some(TOKEN), None, None).await)
+            .await;
+    assert_eq!(compile.0, StatusCode::OK);
+    assert_eq!(compile.1["batches"][0]["status"], "failed");
+
+    let status =
+        json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
+    assert_eq!(status.1["pending_queue"], 1);
+    assert_eq!(
+        status.1["failed_queue"].as_array().expect("failed").len(),
+        1
+    );
+    assert_eq!(status.1["failed_queue"][0]["source_id"], source_id.as_str());
+    assert_eq!(status.1["failed_queue"][0]["attempts"], 1);
+
+    let retried = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/queue/retry",
+            Some(TOKEN),
+            Some(json_body(json!({"source_id": source_id}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retried.0, StatusCode::OK);
+    assert_eq!(retried.1["affected"][0], source_id.as_str());
+    assert_eq!(retried.1["pending_queue"], 1);
+    assert_eq!(
+        retried.1["failed_queue"].as_array().expect("failed").len(),
+        0
+    );
+
+    let compile_again =
+        json_response(send(&app, Method::POST, "/api/compile", Some(TOKEN), None, None).await)
+            .await;
+    assert_eq!(compile_again.1["batches"][0]["status"], "failed");
+
+    let discarded = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/queue/discard",
+            Some(TOKEN),
+            Some(json_body(json!({"source_id": source_id}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(discarded.0, StatusCode::OK);
+    assert_eq!(discarded.1["affected"][0], source_id.as_str());
+    assert_eq!(discarded.1["pending_queue"], 0);
+    assert_eq!(
+        discarded.1["failed_queue"]
+            .as_array()
+            .expect("failed")
+            .len(),
+        0
+    );
+
+    let missing = send(
+        &app,
+        Method::POST,
+        "/api/queue/discard",
+        Some(TOKEN),
+        Some(json_body(json!({"source_id": source_id}))),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}

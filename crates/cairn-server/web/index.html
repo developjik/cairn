@@ -229,6 +229,11 @@
         </div>
         <div class="health-grid" id="health-grid"></div>
         <div class="review-heading">
+          <h3>실패한 원본 <span id="failed-queue-count" class="count-badge" data-testid="failed-queue-count">0</span></h3>
+          <span class="muted small">다시 시도하면 컴파일을 즉시 실행하고, 건너뛰면 큐에서 제거합니다. 원본 파일은 sources에 남습니다.</span>
+        </div>
+        <div id="failed-queue-list" class="failed-queue-list" data-testid="failed-queue-list"></div>
+        <div class="review-heading">
           <h3>열린 모순 <span id="open-conflict-count" class="count-badge" data-testid="open-conflict-count">0</span></h3>
           <span class="muted small">A 채택 / B 채택은 패자를 Superseded로 보존하고, 조건부 공존은 양쪽을 유지합니다.</span>
         </div>

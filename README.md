@@ -2,7 +2,7 @@
 
 내 문서와 메모를 AI가 읽기 쉬운 지식으로 정리해 주고, 질문하면 **출처와 함께** 답해 주는 로컬 지식 보관함입니다. 임베딩이나 별도 데이터베이스 설치 없이 내 컴퓨터 폴더(그리고 원하면 Git)에 저장됩니다.
 
-- 원본 문서는 `sources/`에 그대로 보존됩니다. 현재 Markdown, TXT, HTML, JSON, 코드 같은 UTF-8 텍스트 문서를 지원하며 PDF·Word 바이너리 문서는 아직 직접 넣을 수 없습니다.
+- 원본 문서는 `sources/`에 그대로 보존됩니다. Markdown, TXT, HTML, JSON, 코드 같은 UTF-8 텍스트 문서를 기본으로 지원합니다. PDF·Word·PowerPoint·Excel은 `vault.toml`의 `[ingest] doc_converter`에 MarkItDown 같은 외부 변환기를 지정하면 변환된 Markdown으로 저장합니다.
 - AI가 정리한 지식은 근거 없는 내용이 들어오지 않도록 검증한 뒤에만 저장됩니다.
 - 질문 답변에는 원문 인용이 붙고, 확인되지 않은 내용은 "근거 없음"으로 따로 표시됩니다.
 
@@ -82,6 +82,17 @@ fallback_adapter = ""
 ```
 
 API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`로 전달합니다. 로컬 Ollama는 `primary_adapter = "ollama"`로 쓸 수 있습니다. `fallback_adapter`를 설정하면 1차 어댑터가 인증 오류나 실행 오류로 실패할 때 대체 어댑터로 자동 재시도합니다.
+
+### 선택: PDF·Word 문서 넣기
+
+`vault.toml`에 Markdown을 표준 출력으로 내보내는 변환기 실행 파일을 지정합니다.
+
+```toml
+[ingest]
+doc_converter = "markitdown"
+```
+
+변환기는 문서 경로 하나를 인자로 받고 UTF-8 Markdown을 표준 출력으로 내보내야 합니다. MarkItDown CLI가 이 형식과 맞습니다. 원본 바이너리는 `sources/<id>/raw.<ext>`에 그대로 보존되고, 변환 결과는 `extracted.txt`에 들어갑니다. 변환기를 지정하지 않으면 `.pdf`, `.docx` 같은 바이너리 문서는 명확한 오류로 거절됩니다.
 
 ### 3. 매일 사용하기
 

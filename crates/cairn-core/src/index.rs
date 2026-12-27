@@ -657,7 +657,7 @@ fn query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-fn strip_josa(token: &str) -> String {
+pub(crate) fn strip_josa(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
     for suffix in JOSA {
         let suffix_chars: Vec<char> = suffix.chars().collect();

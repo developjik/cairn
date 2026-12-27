@@ -945,3 +945,101 @@ fn failed_source_stops_retrying_after_attempt_cap() {
         lint.issues
     );
 }
+
+#[test]
+fn retry_and_discard_queue_actions_update_failed_entries() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, _req| Ok("not json at all".to_owned())),
+    );
+    let record = service
+        .vault_ingest(&IngestInput::Text {
+            name: "bad.md".to_owned(),
+            text: "# 실패 문서\n\n한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    let first = service.vault_compile().expect("compile");
+    assert_eq!(first.batches[0].status, BatchStatus::Failed);
+
+    let retried = service
+        .retry_failed_sources(Some(record.id.as_str()))
+        .expect("retry");
+    assert_eq!(retried.affected, vec![record.id.clone()]);
+    assert_eq!(retried.pending_queue, 1);
+    assert!(retried.failed_queue.is_empty());
+    let queue = queue_entries(&service);
+    assert_eq!(queue[0]["status"], "pending");
+    assert_eq!(queue[0]["attempts"], 0);
+    assert!(queue[0]["last_error"].is_null());
+
+    let failed = service.vault_compile().expect("compile again");
+    assert_eq!(failed.batches[0].status, BatchStatus::Failed);
+    let discarded = service
+        .discard_queue_source(record.id.as_str())
+        .expect("discard");
+    assert_eq!(discarded.affected, vec![record.id.clone()]);
+    assert_eq!(discarded.pending_queue, 0);
+    assert!(discarded.failed_queue.is_empty());
+    assert!(queue_entries(&service).is_empty());
+
+    let missing = service.discard_queue_source("0".repeat(64).as_str());
+    assert!(matches!(missing, Err(PipelineError::NotFound(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_document_ingest_uses_configured_converter() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestDir::new();
+    let converter = temp.path.join("fake-converter");
+    fs::write(
+        &converter,
+        "#!/bin/sh\ncat \"$1\" >/dev/null\nprintf '# 변환된 PDF\\n\\nPDF에서 추출한 예약 정책\\n'\n",
+    )
+    .expect("write converter");
+    fs::set_permissions(&converter, fs::Permissions::from_mode(0o755)).expect("chmod converter");
+
+    let root = temp.vault_path();
+    Vault::init(&root, "converter-vault").expect("init vault");
+    let config_path = root.join("vault.toml");
+    let text = fs::read_to_string(&config_path).expect("read config");
+    let replacement = format!(
+        "doc_converter = \"{}\"",
+        converter.to_str().expect("utf8 converter path")
+    );
+    assert!(text.contains("doc_converter = \"\""));
+    fs::write(
+        &config_path,
+        text.replace("doc_converter = \"\"", &replacement),
+    )
+    .expect("write config");
+    let vault = Vault::open(&root).expect("open configured vault");
+    let bytes = b"\x00\x01binary pdf bytes";
+    let record = vault
+        .ingest_source("policy.pdf", bytes, 10)
+        .expect("ingest converted pdf");
+    assert_eq!(record.extension, "pdf");
+    let extracted = vault
+        .read_source_extracted(&record.id)
+        .expect("read extracted");
+    assert!(extracted.contains("변환된 PDF"));
+    assert!(extracted.contains("PDF에서 추출한 예약 정책"));
+    let raw = fs::read(vault.source_dir(&record.id).join("raw.pdf")).expect("raw preserved");
+    assert_eq!(raw, bytes);
+    let again = vault
+        .ingest_source("policy.pdf", bytes, 11)
+        .expect("idempotent ingest");
+    assert_eq!(again.id, record.id);
+
+    let default_root = temp.path.join("default-vault");
+    let default_vault = Vault::init(&default_root, "default-vault").expect("init default");
+    let error = default_vault
+        .ingest_source("policy.pdf", b"\x00\x01other pdf", 12)
+        .expect_err("missing converter should fail");
+    assert!(
+        error.to_string().contains("requires a converter"),
+        "{error}"
+    );
+}

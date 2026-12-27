@@ -21,8 +21,9 @@ use cairn_core::git;
 use cairn_core::llm::CancelFlag;
 use cairn_core::pipeline::{
     AskResult, CompileProgressSink, CompileResult, ConflictResolutionChoice, ConflictsReport,
-    IngestInput, LintReport, MapView, PipelineError, ResolveConflictResult, StaleNode,
-    StatusReport, VaultService, vault_ask_multi, vault_ask_registry, vault_search_readonly,
+    IngestInput, LintReport, MapView, PipelineError, QueueActionReport, ResolveConflictResult,
+    StaleNode, StatusReport, VaultService, vault_ask_multi, vault_ask_registry,
+    vault_search_readonly,
 };
 use cairn_core::registry::Registry;
 use futures_util::Stream;
@@ -442,6 +443,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ingest", post(post_ingest))
         .route("/api/compile", post(post_compile))
         .route("/api/compile/cancel", post(post_cancel_compile))
+        .route("/api/queue/retry", post(post_queue_retry))
+        .route("/api/queue/discard", post(post_queue_discard))
         .route("/api/search", get(get_search))
         .route("/api/ask", post(post_ask))
         .route("/api/sources/{id}/slice", get(get_source_slice))
@@ -1133,6 +1136,47 @@ async fn post_cancel_compile(
     }
     let cancelled = state.cancel_run(&run_id);
     Ok(Json(CancelResponse { run_id, cancelled }))
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueRetryRequest {
+    #[serde(default)]
+    source_id: Option<String>,
+}
+
+async fn post_queue_retry(
+    State(state): State<AppState>,
+    Json(payload): Json<QueueRetryRequest>,
+) -> Result<Json<QueueActionReport>, ApiError> {
+    let source_id = payload
+        .source_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let report = run_blocking(&state, move |service| {
+        service.retry_failed_sources(source_id.as_deref())
+    })
+    .await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueDiscardRequest {
+    source_id: String,
+}
+
+async fn post_queue_discard(
+    State(state): State<AppState>,
+    Json(payload): Json<QueueDiscardRequest>,
+) -> Result<Json<QueueActionReport>, ApiError> {
+    let source_id = payload.source_id.trim().to_owned();
+    if source_id.is_empty() {
+        return Err(ApiError::bad_request("source_id is required"));
+    }
+    let report = run_blocking(&state, move |service| {
+        service.discard_queue_source(&source_id)
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 async fn get_search(

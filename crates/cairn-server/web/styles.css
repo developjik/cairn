@@ -131,6 +131,10 @@ code { font-family: var(--font-mono); font-size: 0.9em; background: var(--panel-
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: var(--shadow-soft); padding: 16px;
 }
+.failed-queue-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.failed-queue-item { display: flex; flex-direction: column; gap: 8px; }
+.failed-queue-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.failed-queue-error { color: var(--muted); font-size: 13px; word-break: break-word; }
 .panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .heading-right { display: flex; align-items: center; gap: 8px; }
 .panel-heading h3 { font-size: 15px; }

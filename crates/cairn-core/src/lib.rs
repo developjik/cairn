@@ -37,13 +37,13 @@ pub use map_gen::{
 pub use pipeline::{
     AskCitation, AskResult, BatchOutcome, BatchStatus, CompileResult, ConflictResolutionChoice,
     ConflictState, ConflictView, ConflictsReport, IngestInput, LintReport, MapView, PipelineError,
-    QueueEntry, QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice, StatusReport,
-    VaultService, vault_ask_multi, vault_ask_registry,
+    QueueActionReport, QueueEntry, QueueStatus, ResolveConflictResult, RetrieveTrace, SourceSlice,
+    StatusReport, VaultService, vault_ask_multi, vault_ask_registry,
 };
 pub use registry::{
     CONFIG_DIR_ENV, REGISTRY_FILE, Registry, RegistryError, VaultEntry, VaultPermission,
 };
 pub use vault::{
-    Budgets, GitConfig, LlmConfig, Vault, VaultConfig, VaultError, VaultLock, atomic_write,
-    atomic_write_batch, parse_node_document, serialize_node_document,
+    Budgets, GitConfig, IngestConfig, LlmConfig, Vault, VaultConfig, VaultError, VaultLock,
+    atomic_write, atomic_write_batch, parse_node_document, serialize_node_document,
 };
