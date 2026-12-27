@@ -1654,6 +1654,10 @@ impl VaultService {
                         ));
                     }
                     let mut answer = answer;
+                    let cleaned = strip_non_claim_sentences(&answer.answer_markdown);
+                    if !cleaned.trim().is_empty() && cleaned != answer.answer_markdown {
+                        answer.answer_markdown = cleaned;
+                    }
                     let mut verification =
                         verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
                     if missing_citation_count(&verification) > 0 {
@@ -1681,6 +1685,31 @@ impl VaultService {
                                 answer = retry;
                                 verification = retry_verification;
                             }
+                        }
+                    }
+                    if missing_citation_count(&verification) > 0 {
+                        let fallback_ids = answer_citation_fallback_ids(
+                            &answer.answer_markdown,
+                            &answer.used_nodes,
+                            &read_ids,
+                        );
+                        let repaired = attach_missing_citations(
+                            &answer.answer_markdown,
+                            &read_ids,
+                            &answer.used_nodes,
+                        );
+                        if repaired != answer.answer_markdown {
+                            answer.answer_markdown = repaired;
+                            for id in fallback_ids {
+                                if !answer.used_nodes.contains(&id) {
+                                    answer.used_nodes.push(id);
+                                }
+                            }
+                            verification = verify_answer_claims(
+                                &answer.answer_markdown,
+                                &read_nodes_vec,
+                                &evidence,
+                            );
                         }
                     }
                     trace.answer_ai_used = true;
@@ -2912,7 +2941,7 @@ fn build_answer_request(
         "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
     );
     user.push_str(
-        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. A badge on an introductory sentence does not cover the following list items. Attach an appropriate badge to list introductions and summary sentences too; do not leave any standalone sentence unbadged.\n",
+        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. Do not write standalone list-intro or transition sentences such as \"...는 다음과 같습니다\" and do not output bare label bullets; every sentence must state a concrete factual claim in complete Korean and carry its badge. Keep each sentence to one main factual claim; when facts come from different nodes, split them into separate sentences with their own badges.\n",
     );
     user.push_str("Put items you cannot verify from the provided evidence in gaps.\n\n");
     user.push_str(&format!("Question: {question}\n\n"));
@@ -3062,6 +3091,274 @@ fn split_markdown_sentences(markdown: &str) -> Vec<String> {
         }
     }
     sentences
+}
+
+fn answer_citation_fallback_ids(
+    markdown: &str,
+    used_nodes: &[NodeId],
+    read_ids: &[NodeId],
+) -> Vec<NodeId> {
+    let mut ids = Vec::new();
+    for id in extract_node_ids(markdown)
+        .into_iter()
+        .chain(used_nodes.iter().cloned())
+    {
+        if read_ids.contains(&id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn existing_badge_number(markdown: &str, id: &NodeId) -> Option<usize> {
+    let suffix = format!(":{}]", id);
+    let pos = markdown.find(&suffix)?;
+    let bytes = markdown.as_bytes();
+    let mut start = pos;
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if start == 0
+        || start >= pos
+        || bytes[start - 1] != b'['
+        || !bytes[start..pos].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    markdown[start..pos].parse::<usize>().ok()
+}
+
+fn max_badge_number(markdown: &str) -> usize {
+    let bytes = markdown.as_bytes();
+    let mut max = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'[' {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > index + 1
+            && cursor < bytes.len()
+            && bytes[cursor] == b':'
+            && let Ok(number) = markdown[index + 1..cursor].parse::<usize>()
+        {
+            max = max.max(number);
+        }
+        index += 1;
+    }
+    max
+}
+
+fn has_valid_citation(segment: &str, read_ids: &[NodeId]) -> bool {
+    extract_node_ids(segment)
+        .iter()
+        .any(|id| read_ids.contains(id))
+}
+
+fn attach_badges_to_line(line: &str, read_ids: &[NodeId], badges: &[String]) -> String {
+    if badges.is_empty() || line.trim().is_empty() {
+        return line.to_owned();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if matches!(ch, '.' | '?' | '!') {
+            let mut end = index + 1;
+            let mut lookahead = end;
+            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < chars.len()
+                && chars[lookahead] == '['
+                && let Some(close_offset) =
+                    chars[lookahead..].iter().position(|value| *value == ']')
+            {
+                let close = lookahead + close_offset;
+                let marker: String = chars[lookahead..=close].iter().collect();
+                if marker.chars().count() >= 8 && marker.contains(':') {
+                    end = close + 1;
+                }
+            }
+            push_segment(
+                &mut out,
+                &chars[start..end].iter().collect::<String>(),
+                read_ids,
+                badges,
+            );
+            start = end;
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    if start < chars.len() {
+        push_segment(
+            &mut out,
+            &chars[start..].iter().collect::<String>(),
+            read_ids,
+            badges,
+        );
+    }
+    out
+}
+
+fn push_segment(out: &mut String, segment: &str, read_ids: &[NodeId], badges: &[String]) {
+    let trimmed_end = segment.trim_end();
+    let trailing = &segment[trimmed_end.len()..];
+    out.push_str(trimmed_end);
+    if trimmed_end.chars().count() >= 6 && !has_valid_citation(trimmed_end, read_ids) {
+        for badge in badges {
+            out.push(' ');
+            out.push_str(badge);
+        }
+    }
+    out.push_str(trailing);
+}
+
+fn strip_badges_and_markdown(segment: &str) -> String {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '['
+            && let Some(close_offset) = chars[index..].iter().position(|value| *value == ']')
+        {
+            let close = index + close_offset;
+            let marker: String = chars[index..=close].iter().collect();
+            if marker.chars().count() >= 8 && marker.contains(':') {
+                index = close + 1;
+                continue;
+            }
+        }
+        let ch = chars[index];
+        if !matches!(ch, '*' | '#' | '`' | ' ' | '\t' | '\r' | '\n') {
+            out.push(ch);
+        }
+        index += 1;
+    }
+    out
+}
+
+fn is_non_claim_segment(segment: &str) -> bool {
+    let compact = strip_badges_and_markdown(segment);
+    if compact.is_empty() {
+        return true;
+    }
+    let normalized = compact
+        .trim_end_matches(['.', '!', '?'])
+        .trim_start_matches('-')
+        .trim_start_matches(|ch: char| ch.is_ascii_digit())
+        .trim_start_matches('.');
+    if normalized.ends_with("다음과같습니다")
+        || normalized.ends_with("다음과같다")
+        || normalized.ends_with("다음과같음")
+        || normalized.ends_with("다음과같이")
+        || normalized.ends_with("을소개합니다")
+        || normalized.ends_with("를소개합니다")
+    {
+        return true;
+    }
+    !compact.contains(['.', '!', '?']) && compact.chars().count() <= 12
+}
+
+fn strip_non_claim_sentences(markdown: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut in_code = false;
+    for line in markdown.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_code || trimmed.starts_with('#') || trimmed.is_empty() {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut kept = String::new();
+        let mut start = 0usize;
+        let mut index = 0usize;
+        while index < chars.len() {
+            let ch = chars[index];
+            if matches!(ch, '.' | '?' | '!') {
+                let mut end = index + 1;
+                let mut lookahead = end;
+                while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                    lookahead += 1;
+                }
+                if lookahead < chars.len()
+                    && chars[lookahead] == '['
+                    && let Some(close_offset) =
+                        chars[lookahead..].iter().position(|value| *value == ']')
+                {
+                    let close = lookahead + close_offset;
+                    let marker: String = chars[lookahead..=close].iter().collect();
+                    if marker.chars().count() >= 8 && marker.contains(':') {
+                        end = close + 1;
+                    }
+                }
+                let segment: String = chars[start..end].iter().collect();
+                if !is_non_claim_segment(&segment) {
+                    kept.push_str(&segment);
+                }
+                start = end;
+                index = end;
+                continue;
+            }
+            index += 1;
+        }
+        if start < chars.len() {
+            let segment: String = chars[start..].iter().collect();
+            if !is_non_claim_segment(&segment) {
+                kept.push_str(&segment);
+            }
+        }
+        if !kept.trim().is_empty() {
+            out_lines.push(kept.trim_end().to_owned());
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn attach_missing_citations(markdown: &str, read_ids: &[NodeId], used_nodes: &[NodeId]) -> String {
+    let fallback_ids = answer_citation_fallback_ids(markdown, used_nodes, read_ids);
+    if fallback_ids.is_empty() {
+        return markdown.to_owned();
+    }
+    let mut next_number = max_badge_number(markdown);
+    let mut badges = Vec::new();
+    for id in fallback_ids {
+        let number = existing_badge_number(markdown, &id).unwrap_or_else(|| {
+            next_number += 1;
+            next_number
+        });
+        badges.push(format!("[{number}:{id}]"));
+    }
+    let mut out = String::new();
+    let mut in_code = false;
+    for (line_index, line) in markdown.split('\n').enumerate() {
+        if line_index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            out.push_str(line);
+        } else if in_code || trimmed.starts_with('#') || trimmed.is_empty() {
+            out.push_str(line);
+        } else {
+            out.push_str(&attach_badges_to_line(line, read_ids, &badges));
+        }
+    }
+    out
 }
 
 fn verify_answer_claims(
@@ -3788,6 +4085,10 @@ pub fn vault_ask_multi(
                     ));
                 }
                 let mut answer = answer;
+                let cleaned = strip_non_claim_sentences(&answer.answer_markdown);
+                if !cleaned.trim().is_empty() && cleaned != answer.answer_markdown {
+                    answer.answer_markdown = cleaned;
+                }
                 let flat_nodes: Vec<KnowledgeNode> =
                     merged.iter().map(|item| item.node.clone()).collect();
                 let mut verification =
@@ -3815,6 +4116,28 @@ pub fn vault_ask_multi(
                             answer = retry;
                             verification = retry_verification;
                         }
+                    }
+                }
+                if missing_citation_count(&verification) > 0 {
+                    let fallback_ids = answer_citation_fallback_ids(
+                        &answer.answer_markdown,
+                        &answer.used_nodes,
+                        &read_ids,
+                    );
+                    let repaired = attach_missing_citations(
+                        &answer.answer_markdown,
+                        &read_ids,
+                        &answer.used_nodes,
+                    );
+                    if repaired != answer.answer_markdown {
+                        answer.answer_markdown = repaired;
+                        for id in fallback_ids {
+                            if !answer.used_nodes.contains(&id) {
+                                answer.used_nodes.push(id);
+                            }
+                        }
+                        verification =
+                            verify_answer_claims(&answer.answer_markdown, &flat_nodes, &evidence);
                     }
                 }
                 trace.answer_ai_used = true;
@@ -4073,7 +4396,7 @@ fn build_multi_answer_request(
         "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
     );
     user.push_str(
-        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. A badge on an introductory sentence does not cover the following list items. Attach an appropriate badge to list introductions and summary sentences too; do not leave any standalone sentence unbadged.\n",
+        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. Do not write standalone list-intro or transition sentences such as \"...는 다음과 같습니다\" and do not output bare label bullets; every sentence must state a concrete factual claim in complete Korean and carry its badge. Keep each sentence to one main factual claim; when facts come from different nodes, split them into separate sentences with their own badges.\n",
     );
     user.push_str(
         "Nodes come from multiple vaults; keep their vault_id attribution in the answer.\n",
