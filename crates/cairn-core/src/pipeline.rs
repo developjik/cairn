@@ -2464,6 +2464,28 @@ fn nearest_nonempty_line_anchor(extracted: &str, anchor: &str) -> Option<String>
         .map(|previous| format!("L{}", previous + 1))
 }
 
+fn clamped_line_anchor(extracted: &str, anchor: &str) -> Option<String> {
+    let rest = anchor.trim().strip_prefix('L')?;
+    let (start, end) = if let Some((start, end)) = rest.split_once("-L") {
+        (start.parse::<usize>().ok()?, end.parse::<usize>().ok()?)
+    } else {
+        let line = rest.parse::<usize>().ok()?;
+        (line, line)
+    };
+    let line_count = extracted.lines().count();
+    if line_count == 0 {
+        return None;
+    }
+    let start = start.clamp(1, line_count);
+    let end = end.max(start).min(line_count);
+    let candidate = format!("L{start}-L{end}");
+    let excerpt = gate::extract_anchor(extracted, &candidate).ok()?;
+    if !gate::normalize_excerpt(&excerpt).is_empty() {
+        return Some(candidate);
+    }
+    nearest_nonempty_line_anchor(extracted, &format!("L{start}"))
+}
+
 fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(), String> {
     let mut source_cache: BTreeMap<SourceId, String> = BTreeMap::new();
     for op in &mut patch.ops {
@@ -2492,8 +2514,20 @@ fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(
             let extracted = source_cache
                 .get(&citation.source_id)
                 .expect("source cache inserted above");
-            let mut excerpt = gate::extract_anchor(extracted, &citation.anchor)
-                .map_err(|error| error.to_string())?;
+            let mut excerpt = match gate::extract_anchor(extracted, &citation.anchor) {
+                Ok(excerpt) => excerpt,
+                Err(_) => {
+                    let Some(anchor) = clamped_line_anchor(extracted, &citation.anchor) else {
+                        return Err(format!(
+                            "citation anchor is outside the source: {}",
+                            citation.anchor
+                        ));
+                    };
+                    citation.anchor = anchor;
+                    gate::extract_anchor(extracted, &citation.anchor)
+                        .map_err(|error| error.to_string())?
+                }
+            };
             if gate::normalize_excerpt(&excerpt).is_empty()
                 && let Some(anchor) = nearest_nonempty_line_anchor(extracted, &citation.anchor)
             {

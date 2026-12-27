@@ -801,6 +801,41 @@ fn compile_repairs_llm_citation_hash_deterministically() {
 }
 
 #[test]
+fn compile_clamps_out_of_range_line_anchor() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            let (sid, content) = blocks.first().expect("source block");
+            let mut node = node_for_source(sid, content, None);
+            node.citations[0].anchor = "L4-L12".to_owned();
+            let patch = VaultPatch {
+                batch_sources: vec![sid.clone()],
+                summary: "out of range anchor".to_owned(),
+                ops: vec![PatchOp::CreateNode(node)],
+            };
+            Ok(serde_json::to_string(&patch).expect("serialize"))
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n재고가 부족하면 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(
+        compiled.batches[0].status,
+        BatchStatus::Committed,
+        "{compiled:?}"
+    );
+    let nodes = service.vault().read_nodes().expect("nodes");
+    let node = nodes.values().next().expect("node");
+    assert_eq!(node.citations[0].anchor, "L3-L3");
+}
+
+#[test]
 fn compile_rejects_patch_that_does_not_cite_every_batch_source() {
     let temp = TestDir::new();
     let service = open_service(
