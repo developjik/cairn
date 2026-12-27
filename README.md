@@ -8,28 +8,24 @@
 
 기술 설계는 [아키텍처](docs/architecture.md), 단계별 계획은 [구현 계획](docs/plan.md)에 있습니다.
 
-## 엄마도 바로 쓰는 방법
+## 설치 없이 바로 실행하기 (macOS, 권장)
 
-한 번만 준비하면, 평소에는 **Finder에서 `start-ks.command`를 더블클릭**하기만 하면 됩니다.
+Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 지원하는 범용 앱입니다.
 
-### 1. 처음 준비 (가족이 한 번만 도와주면 됩니다)
+### 1. 앱 다운로드
 
-1. 이 저장소 폴더를 엽니다.
-2. macOS Finder에서 루트의 **`start-ks.command`**를 더블클릭합니다.
-   - 처음 한 번은 앱을 빌드하느라 1~2분 걸릴 수 있습니다.
-   - 빌드하려면 Rust가 필요합니다. 없으면 터미널에서 아래 한 줄로 설치합니다.
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-   - macOS가 "개발자를 확인할 수 없음"이라고 하면 Finder에서 `start-ks.command`를 우클릭 → **열기**를 한 번 선택합니다.
-
-처음 실행하면 아래 위치에 보관함이 자동으로 만들어지고 브라우저에 4개 화면이 열립니다.
+1. [최신 배포판 Releases](https://github.com/developjik/knowledge-studio/releases/latest)에서 **`Knowledge-Studio-0.1.0-macos-universal.zip`**을 받습니다.
+2. 압축을 풀고 **`Knowledge Studio.app`**을 **응용 프로그램(Applications)** 폴더로 옮깁니다.
+3. 처음 열 때는 앱을 우클릭 → **열기**를 한 번 선택합니다. (인터넷에서 받은 앱 확인 절차)
+4. 그러면 아래 위치에 보관함이 자동으로 만들어지고, 첫 설정용 `vault.toml`이 열리면서 브라우저에 UI가 열립니다.
 
 ```text
 ~/Documents/Knowledge Studio Vault
 ```
+
+> 두 번째 실행부터는 앱 아이콘을 더블클릭만 하면 됩니다.
+
+터미널에서만 쓰고 싶다면 Releases의 `ks-0.1.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./ks`를 실행하면 됩니다.
 
 ### 2. AI 설정 (처음 한 번만)
 
@@ -83,7 +79,7 @@ API 주소와 키는 환경 변수 `KS_HTTP_BASE_URL`, `KS_HTTP_API_KEY`로 전�
 
 ### 3. 매일 사용하기
 
-`start-ks.command`를 더블클릭하면 기본 브라우저에서 아래 화면이 열립니다.
+`Knowledge Studio` 앱을 더블클릭하면 기본 브라우저에서 아래 화면이 열립니다.
 
 1. **투입 · 컴파일 (INGEST)** — 문서를 끌어다 놓거나 텍스트를 붙여넣고 **텍스트 수집 및 컴파일**을 누릅니다. 진행 단계가 화면에 바로 보이고, 끝나면 추가된 노드 수와 커밋 번호가 나옵니다.
 2. **지식 지도 (MAP)** — 주제 카드를 누르면 정리된 지식과 출처를 읽을 수 있습니다.
@@ -92,42 +88,56 @@ API 주소와 키는 환경 변수 `KS_HTTP_BASE_URL`, `KS_HTTP_API_KEY`로 전�
 
 > 노트를 직접 편집할 필요는 없습니다. 원본 문서만 넣고 질문하면 됩니다. 잘못 컴파일했으면 화면의 **원클릭 되돌리기**로 마지막 배치를 되돌릴 수 있습니다.
 
-## 터미널이 편할 때
+## 소스에서 직접 실행하기 (개발자용)
+
+배포판을 만들거나 코드를 수정할 때만 Rust가 필요합니다. Rust 1.99.1(edition 2024)을 설치한 뒤:
 
 ```bash
-# 보관함 직접 만들기
-./target/release/ks init ~/knowledge-vault
+cargo build --release -p ks-app
+./target/release/ks --version
 
-# 문서 넣고 컴파일
-./target/release/ks --vault ~/knowledge-vault add ./notes/정책.md
-./target/release/ks --vault ~/knowledge-vault compile
-
-# 검색과 근거 질문
-./target/release/ks --vault ~/knowledge-vault search "부분 예약"
-./target/release/ks --vault ~/knowledge-vault ask "재고가 부족하면 주문을 어떻게 처리해?"
-
-# UI 열기
-./target/release/ks --vault ~/knowledge-vault ui
+# 배포용 앱(.app)과 CLI 압축 파일 만들기
+./scripts/package-release.sh
 ```
 
-`start-ks.command`는 내부적으로 `scripts/start-ui.sh`를 실행합니다. 보관함을 다른 폴더로 지정하고 싶으면 터미널에서 아래처럼 실행하면 됩니다.
+저장소 루트의 `start-ks.command`를 더블클릭해도 앱이 없을 때 자동으로 빌드한 뒤 UI를 엽니다. 보관함을 다른 폴더로 지정하려면:
 
 ```bash
 KS_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 ```
 
+## 터미널이 편할 때
+
+```bash
+# 보관함 직접 만들기
+./ks init ~/knowledge-vault
+
+# 문서 넣고 컴파일
+./ks --vault ~/knowledge-vault add ./notes/정책.md
+./ks --vault ~/knowledge-vault compile
+
+# 검색과 근거 질문
+./ks --vault ~/knowledge-vault search "부분 예약"
+./ks --vault ~/knowledge-vault ask "재고가 부족하면 주문을 어떻게 처리해?"
+
+# UI 열기
+./ks --vault ~/knowledge-vault ui
+```
+
+위 예시의 `./ks`는 Releases에서 받은 CLI 압축을 풀었거나 `cargo build --release -p ks-app`로 만든 바이너리 위치에 맞춰 사용하면 됩니다.
+
 ## 고급 기능
 
 ```bash
 # 외부 AI 에이전트가 읽기 전용으로 지식 보관함을 조회 (MCP 서버)
-./target/release/ks mcp --vault ~/knowledge-vault --read-only
+./ks mcp --vault ~/knowledge-vault --read-only
 
 # 여러 보관함 등록과 동시 질의
-./target/release/ks vaults register ~/knowledge-vault --id personal --name personal
-./target/release/ks ask --vaults personal,project "예약 규칙"
+./ks vaults register ~/knowledge-vault --id personal --name personal
+./ks ask --vaults personal,project "예약 규칙"
 
 # 폴더에 문서를 넣으면 자동으로 컴파일하는 정원사 모드
-./target/release/ks --vault ~/knowledge-vault agent watch
+./ks --vault ~/knowledge-vault agent watch
 ```
 
 ## 문제가 생기면
@@ -138,8 +148,6 @@ KS_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 - **같은 문서를 두 번 넣었을 때** — 같은 해시의 원본은 자동으로 한 번만 저장됩니다.
 
 ## 개발과 검증
-
-Rust 1.99.1(edition 2024)이 필요합니다. `rust-toolchain.toml`이 도구체인을 고정합니다.
 
 ```bash
 cargo fmt --all --check
