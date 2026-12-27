@@ -825,6 +825,7 @@ impl VaultService {
                     break;
                 }
             };
+            let value = normalize_llm_patch_value(value);
             let mut patch: VaultPatch = match serde_json::from_value(value) {
                 Ok(patch) => patch,
                 Err(error) => {
@@ -1542,6 +1543,135 @@ fn compile_context(
         .collect())
 }
 
+fn normalize_llm_patch_value(mut value: Value) -> Value {
+    let Some(ops) = value.get_mut("ops").and_then(Value::as_array_mut) else {
+        return value;
+    };
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    for op in ops.iter_mut() {
+        let Some(op_object) = op.as_object_mut() else {
+            continue;
+        };
+        let op_name = op_object
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let node = match op_name.as_str() {
+            "create_node" => op_object.get_mut("data"),
+            "update_node" => op_object
+                .get_mut("data")
+                .and_then(|data| data.get_mut("next")),
+            "supersede_node" => op_object
+                .get_mut("data")
+                .and_then(|data| data.get_mut("new_node")),
+            _ => None,
+        };
+        if let Some(node) = node.and_then(Value::as_object_mut) {
+            normalize_llm_node_value(node, &mut remap);
+        }
+    }
+    for op in ops.iter_mut() {
+        replace_llm_node_refs(op, &remap);
+    }
+    value
+}
+
+fn normalize_llm_node_value(
+    node: &mut serde_json::Map<String, Value>,
+    remap: &mut BTreeMap<String, String>,
+) {
+    let old_id = node.get("id").and_then(Value::as_str).map(str::to_owned);
+    let valid_id = old_id.as_deref().and_then(|raw| NodeId::parse(raw).ok());
+    if valid_id.is_none() {
+        let new_id = NodeId::new().as_str().to_owned();
+        if let Some(old_id) = old_id {
+            remap.insert(old_id, new_id.clone());
+        }
+        node.insert("id".to_owned(), Value::String(new_id));
+    }
+    if let Some(Value::String(state)) = node.get("status") {
+        let state = state.trim().to_ascii_lowercase();
+        node.insert("status".to_owned(), serde_json::json!({"state": state}));
+    }
+    if let Some(Value::String(kind)) = node.get("kind") {
+        let kind = kind.trim().to_ascii_lowercase();
+        node.insert("kind".to_owned(), Value::String(kind));
+    }
+    if let Some(Value::String(confidence)) = node.get("confidence") {
+        let confidence = confidence.trim().to_ascii_lowercase();
+        node.insert("confidence".to_owned(), Value::String(confidence));
+    }
+    if node.get("updated_at").is_none_or(Value::is_null) {
+        node.insert("updated_at".to_owned(), serde_json::json!(now_unix()));
+    }
+    if let Some(Value::Array(links)) = node.get_mut("links") {
+        for link in links {
+            if let Some(object) = link.as_object_mut()
+                && let Some(Value::String(rel)) = object.get("rel")
+            {
+                let normalized = match rel.trim().to_ascii_lowercase().as_str() {
+                    "relates_to" | "related" | "relates" | "relation" => "relates_to",
+                    "depends_on" | "depends" | "dependency" => "depends_on",
+                    "contradicts" | "contradict" | "conflicts" => "contradicts",
+                    "supports" | "support" => "supports",
+                    _ => rel.trim(),
+                };
+                object.insert("rel".to_owned(), Value::String(normalized.to_owned()));
+            }
+        }
+    }
+}
+
+fn replace_llm_node_refs(value: &mut Value, remap: &BTreeMap<String, String>) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "id" | "target" | "old_id" | "claim_a" | "claim_b"
+                ) && let Some(raw) = child.as_str()
+                    && let Some(replacement) = remap.get(raw)
+                {
+                    *child = Value::String(replacement.clone());
+                    continue;
+                }
+                replace_llm_node_refs(child, remap);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_llm_node_refs(item, remap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn nearest_nonempty_line_anchor(extracted: &str, anchor: &str) -> Option<String> {
+    let trimmed = anchor.trim();
+    if trimmed.contains('-') {
+        return None;
+    }
+    let line_number = trimmed
+        .strip_prefix('L')
+        .and_then(|value| value.parse::<usize>().ok())?;
+    let lines: Vec<&str> = extracted.lines().collect();
+    if line_number == 0 || line_number > lines.len() {
+        return None;
+    }
+    let index = line_number - 1;
+    for (next, line) in lines.iter().enumerate().skip(index + 1) {
+        if !line.trim().is_empty() {
+            return Some(format!("L{}", next + 1));
+        }
+    }
+    lines[..index]
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map(|previous| format!("L{}", previous + 1))
+}
+
 fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(), String> {
     let mut source_cache: BTreeMap<SourceId, String> = BTreeMap::new();
     for op in &mut patch.ops {
@@ -1570,8 +1700,21 @@ fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(
             let extracted = source_cache
                 .get(&citation.source_id)
                 .expect("source cache inserted above");
-            let excerpt = gate::extract_anchor(extracted, &citation.anchor)
+            let mut excerpt = gate::extract_anchor(extracted, &citation.anchor)
                 .map_err(|error| error.to_string())?;
+            if gate::normalize_excerpt(&excerpt).is_empty()
+                && let Some(anchor) = nearest_nonempty_line_anchor(extracted, &citation.anchor)
+            {
+                citation.anchor = anchor;
+                excerpt = gate::extract_anchor(extracted, &citation.anchor)
+                    .map_err(|error| error.to_string())?;
+            }
+            if gate::normalize_excerpt(&excerpt).is_empty() {
+                return Err(format!(
+                    "citation anchor resolves to empty text: {} {}",
+                    citation.source_id, citation.anchor
+                ));
+            }
             citation.excerpt_hash = gate::normalized_excerpt_hash(&excerpt);
         }
     }
@@ -1642,7 +1785,9 @@ body (markdown), updated_at (unix seconds integer).
 `links.target` must be an existing node ULID or a node created earlier in the same patch; use [] when
 no link applies. Citations must reference the provided batch source ids; copy an exact line range
 (L1, L2-L5, etc.) from the source and compute excerpt_hash over that exact normalized excerpt with
-SHA-256 lowercase hex. Never invent citations or ids."#;
+SHA-256 lowercase hex. Anchors use 1-based line numbers. Never cite a blank line: for a source with a
+heading on L1, a blank L2, and body text on L3, cite L3 or L1-L3, never L2. The anchor must cover the
+non-empty lines that support the claim. Never invent citations or ids."#;
     LlmRequest {
         system_prompt: system.to_owned(),
         user_prompt: user,
@@ -1672,41 +1817,89 @@ struct LlmAnswer {
     gaps: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct LlmAnswerWire {
-    answer_markdown: String,
-    #[serde(default)]
-    used_nodes: Vec<String>,
-    #[serde(default)]
-    gaps: Vec<String>,
-}
-
 fn parse_llm_answer(raw: &str, read_ids: &[NodeId]) -> Result<LlmAnswer, String> {
     let value = extract_json(raw).map_err(|error| error.to_string())?;
-    let wire: LlmAnswerWire =
-        serde_json::from_value(value).map_err(|error| format!("invalid answer JSON: {error}"))?;
-    let answer_markdown = wire.answer_markdown.trim().to_owned();
+    let Some(object) = value.as_object() else {
+        return Err("invalid answer JSON: expected object".to_owned());
+    };
+    let answer_markdown = match object.get("answer_markdown") {
+        Some(Value::String(text)) => text.trim().to_owned(),
+        Some(Value::Object(map)) => map
+            .get("markdown")
+            .or_else(|| map.get("text"))
+            .or_else(|| map.get("content"))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
     if answer_markdown.is_empty() {
-        return Err("answer_markdown is empty".to_owned());
+        return Err("invalid answer JSON: answer_markdown must be a non-empty string".to_owned());
+    }
+    let mut raw_used = Vec::new();
+    match object.get("used_nodes") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    raw_used.extend(text.split(',').map(str::trim).filter(|s| !s.is_empty()));
+                } else if let Some(text) = item
+                    .get("id")
+                    .or_else(|| item.get("node_id"))
+                    .or_else(|| item.get("nodeId"))
+                    .and_then(Value::as_str)
+                {
+                    raw_used.push(text.trim());
+                }
+            }
+        }
+        Some(Value::String(text)) => {
+            raw_used.extend(text.split(',').map(str::trim).filter(|s| !s.is_empty()));
+        }
+        _ => {}
     }
     let mut used_nodes = Vec::new();
-    for raw_id in wire.used_nodes {
-        let Ok(node_id) = NodeId::parse(raw_id.trim()) else {
+    for raw_id in raw_used {
+        let Some(id) = raw_id.rsplit('/').next() else {
+            continue;
+        };
+        let Ok(node_id) = NodeId::parse(id.trim()) else {
             continue;
         };
         if read_ids.contains(&node_id) && !used_nodes.contains(&node_id) {
             used_nodes.push(node_id);
         }
     }
+    let mut gaps = Vec::new();
+    match object.get("gaps") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                let text = match item {
+                    Value::String(text) => text.clone(),
+                    Value::Object(map) => map
+                        .get("text")
+                        .or_else(|| map.get("gap"))
+                        .or_else(|| map.get("description"))
+                        .or_else(|| map.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| item.to_string()),
+                    _ => item.to_string(),
+                };
+                let text = text.trim().to_owned();
+                if !text.is_empty() {
+                    gaps.push(text);
+                }
+            }
+        }
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            gaps.push(text.trim().to_owned());
+        }
+        _ => {}
+    }
     Ok(LlmAnswer {
         answer_markdown,
         used_nodes,
-        gaps: wire
-            .gaps
-            .into_iter()
-            .map(|gap| gap.trim().to_owned())
-            .filter(|gap| !gap.is_empty())
-            .collect(),
+        gaps,
     })
 }
 
@@ -1796,6 +1989,7 @@ fn build_answer_request(
     let mut user = String::new();
     user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
     user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
+    user.push_str("answer_markdown must be a string; used_nodes must be an array of node id strings (for example [\"01ABC...\"], never objects); gaps must be an array of plain strings; trace is a JSON object.\n");
     user.push_str(
         "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
     );

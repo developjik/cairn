@@ -795,3 +795,61 @@ fn compile_repairs_llm_citation_hash_deterministically() {
         normalized_excerpt_hash(&excerpt)
     );
 }
+
+#[test]
+fn compile_normalizes_real_model_ids_status_and_blank_anchor() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            let (sid, content) = blocks.first().expect("source block");
+            let node = serde_json::json!({
+                "id": "not-a-valid-ulid",
+                "kind": "Decision",
+                "title": "주문 부분 예약 정책",
+                "summary": "재고가 부족하면 가용 수량만큼 먼저 예약한다.",
+                "status": "active",
+                "confidence": "High",
+                "valid_until": null,
+                "topics": ["inventory-policy"],
+                "entities": ["재고"],
+                "citations": [{
+                    "source_id": sid.as_str(),
+                    "anchor": "L2",
+                    "excerpt_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+                }],
+                "links": [],
+                "body": content
+            });
+            Ok(serde_json::json!({
+                "batch_sources": [sid.as_str()],
+                "summary": "real model normalization",
+                "ops": [{"op": "create_node", "data": node}]
+            })
+            .to_string())
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 주문 부분 예약 정책\n\n가용 재고가 주문량보다 부족하면 가용 수량만큼 먼저 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(compiled.batches[0].status, BatchStatus::Committed);
+    let nodes = service.vault().read_nodes().expect("read nodes");
+    let node = nodes.values().next().expect("node");
+    assert_eq!(node.id.as_str().len(), 26);
+    assert_eq!(node.status, NodeStatus::Active);
+    assert_eq!(node.citations[0].anchor, "L3");
+    let extracted = service
+        .vault()
+        .read_source_extracted(&node.citations[0].source_id)
+        .expect("source");
+    let excerpt = extract_anchor(&extracted, "L3").expect("anchor");
+    assert_eq!(
+        node.citations[0].excerpt_hash,
+        normalized_excerpt_hash(&excerpt)
+    );
+}

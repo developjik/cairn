@@ -482,6 +482,12 @@ fn validate_citation(
         .get(&citation.source_id)
         .expect("source cache inserted above");
     let excerpt = extract_anchor(extracted, &citation.anchor)?;
+    if normalize_excerpt(&excerpt).is_empty() {
+        return Err(ValidationError::InvalidAnchor {
+            anchor: citation.anchor.clone(),
+        }
+        .into());
+    }
     let actual = normalized_excerpt_hash(&excerpt);
     if actual != citation.excerpt_hash {
         return Err(ValidationError::ExcerptHashMismatch {
