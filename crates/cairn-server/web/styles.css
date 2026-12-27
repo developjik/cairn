@@ -131,6 +131,7 @@ code { font-family: var(--font-mono); font-size: 0.9em; background: var(--panel-
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: var(--shadow-soft); padding: 16px;
 }
+.relation-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .failed-queue-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
 .failed-queue-item { display: flex; flex-direction: column; gap: 8px; }
 .failed-queue-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

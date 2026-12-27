@@ -1043,3 +1043,156 @@ fn binary_document_ingest_uses_configured_converter() {
         "{error}"
     );
 }
+
+#[test]
+fn pending_compile_changes_recover_on_demand_and_at_compile_start() {
+    let temp = TestDir::new();
+    let service = open_service(&temp, MockLlm::new(|_index, req| patch_for_prompt(req)));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "doc.md".to_owned(),
+            text: "# 원본 문서\n\n예약 정책 한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let node = service
+        .vault()
+        .read_nodes()
+        .expect("nodes")
+        .into_values()
+        .next()
+        .expect("node");
+    let mut changed = node.clone();
+    changed.summary = "복구 전 변경".to_owned();
+    service.vault().write_node(&changed).expect("dirty node");
+
+    let status = service.vault_status().expect("status");
+    assert!(status.git.dirty);
+    let lint = service.vault_lint().expect("lint");
+    assert!(
+        lint.issues
+            .iter()
+            .any(|issue| issue.contains("recover pending compile")),
+        "lint issues: {:?}",
+        lint.issues
+    );
+
+    let recovered = service.vault_recover().expect("recover");
+    assert!(recovered.recovered);
+    assert!(recovered.commit.is_some());
+    assert!(
+        recovered
+            .files
+            .iter()
+            .any(|path| path.starts_with("nodes/")),
+        "recovered files: {:?}",
+        recovered.files
+    );
+    assert!(!service.vault_status().expect("status").git.dirty);
+
+    changed.summary = "두 번째 변경".to_owned();
+    service
+        .vault()
+        .write_node(&changed)
+        .expect("dirty node again");
+    let compile = service.vault_compile().expect("compile recovers");
+    assert!(compile.batches.is_empty());
+    assert!(!service.vault_status().expect("status").git.dirty);
+    assert_eq!(
+        service.vault().read_node(&node.id).expect("node").summary,
+        "두 번째 변경"
+    );
+}
+
+#[test]
+fn sources_only_dirty_worktree_is_not_committed_by_recovery() {
+    let temp = TestDir::new();
+    let service = open_service(&temp, MockLlm::new(|_index, _req| Ok("{}".to_owned())));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "pending.md".to_owned(),
+            text: "# 대기 문서\n\n내용\n".to_owned(),
+        })
+        .expect("ingest");
+    let recovered = service.vault_recover().expect("recover");
+    assert!(!recovered.recovered);
+    assert!(
+        !recovered.files.iter().any(|path| path.starts_with("nodes/")
+            || path.starts_with("maps/")
+            || path.starts_with("conflicts/")),
+        "files: {:?}",
+        recovered.files
+    );
+    assert!(service.vault_status().expect("status").git.dirty);
+}
+
+#[test]
+fn ask_reports_claim_level_citation_verification() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            if req
+                .user_prompt
+                .contains("Compile the following new sources")
+            {
+                return patch_for_prompt(req);
+            }
+            if req
+                .user_prompt
+                .contains("Return only JSON: {\"topic_maps\"")
+            {
+                return Ok("{\"topic_maps\":[],\"queries\":[]}".to_owned());
+            }
+            if req.user_prompt.contains("answer_markdown") {
+                let Some(node_id) = first_node_id_from_prompt(&req.user_prompt) else {
+                    return Err(LlmError::InvalidOutput("no node id".to_owned()));
+                };
+                let answer = serde_json::json!({
+                    "answer_markdown": format!(
+                        "가용 재고가 부족하면 가용 수량만큼 예약합니다. [1:{node_id}]\n\n달에서 온 외계인이 세금을 낸다. [1:{node_id}]"
+                    ),
+                    "used_nodes": [node_id.as_str()],
+                    "gaps": [],
+                    "trace": {}
+                });
+                return Ok(answer.to_string());
+            }
+            Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "예약정책.md".to_owned(),
+            text: "# 주문 부분 예약 정책\n\n가용 재고가 부족하면 가용 수량만큼 먼저 예약합니다.\n"
+                .to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let answer = service
+        .vault_ask("주문 부분 예약 정책은 무엇인가?")
+        .expect("ask");
+    assert!(
+        answer
+            .verification
+            .iter()
+            .any(|check| check.verified && check.sentence.contains("예약")),
+        "verification: {:?}",
+        answer.verification
+    );
+    let rejected = answer
+        .verification
+        .iter()
+        .find(|check| check.sentence.contains("외계인"))
+        .expect("uncited-different claim sentence");
+    assert!(!rejected.verified);
+    assert!(
+        rejected
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("lexical overlap"),
+        "reason: {:?}",
+        rejected.reason
+    );
+}

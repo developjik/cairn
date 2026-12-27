@@ -53,6 +53,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts_trigram USING fts5(
 	node_id UNINDEXED, title, summary, entities, body,
 	tokenize = 'trigram'
 );
+
+CREATE TABLE IF NOT EXISTS sections (
+	node_id TEXT NOT NULL,
+	ord INTEGER NOT NULL,
+	heading TEXT NOT NULL,
+	body TEXT NOT NULL,
+	PRIMARY KEY (node_id, ord)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
+	node_id UNINDEXED, heading, body,
+	tokenize = 'trigram'
+);
 "#;
 
 const JOSA: &[&str] = &[
@@ -192,6 +205,13 @@ pub struct SearchHit {
     pub expanded: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionHit {
+    pub node_id: NodeId,
+    pub heading: String,
+    pub score: f64,
+}
+
 pub fn index_db_path(vault_root: &Path) -> PathBuf {
     vault_root.join(".cairn").join("index.sqlite")
 }
@@ -324,6 +344,14 @@ impl SearchIndex {
         search_connection(&self.conn, query, limit)
     }
 
+    pub fn search_sections(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SectionHit>, IndexError> {
+        search_sections_connection(&self.conn, query, limit)
+    }
+
     pub fn node_count(&self) -> Result<usize, IndexError> {
         let count: i64 = self
             .conn
@@ -337,6 +365,119 @@ fn visible_node_ids(conn: &Connection) -> Result<BTreeSet<String>, IndexError> {
         conn.prepare("SELECT id FROM nodes WHERE status NOT IN ('superseded', 'archived')")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+}
+
+fn markdown_sections(default_heading: &str, body: &str) -> Vec<(String, String)> {
+    let mut sections = Vec::new();
+    let mut heading = default_heading.to_owned();
+    let mut lines: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        let level = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if (1..=6).contains(&level) && trimmed.chars().nth(level) == Some(' ') {
+            let text = lines.join("\n").trim().to_owned();
+            if !text.is_empty() || !heading.is_empty() {
+                sections.push((heading.clone(), text));
+            }
+            lines.clear();
+            heading = trimmed[level..].trim().to_owned();
+            continue;
+        }
+        lines.push(line);
+    }
+    let text = lines.join("\n").trim().to_owned();
+    if !text.is_empty() || sections.is_empty() {
+        sections.push((heading, text));
+    }
+    sections
+}
+
+fn search_sections_connection(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SectionHit>, IndexError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = query_tokens(trimmed);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let visible = visible_node_ids(conn)?;
+    let mut scores: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let meaningful_chars = trimmed.chars().filter(|ch| !ch.is_whitespace()).count();
+    if meaningful_chars >= 3
+        && let Some(expression) = trigram_match_expression(&tokens)
+    {
+        let sql = "SELECT node_id, heading, bm25(sections_fts, 0.0, 3.0, 2.0)
+                   FROM sections_fts
+                   WHERE sections_fts MATCH ?1";
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(params![expression])?;
+        let mut heading_stmt = conn.prepare("SELECT heading FROM sections WHERE node_id = ?1")?;
+        while let Some(row) = rows.next()? {
+            let node_id: String = row.get(0)?;
+            if !visible.contains(&node_id) {
+                continue;
+            }
+            let compact_heading: String = row.get(1)?;
+            let rank: f64 = row.get(2)?;
+            let heading = heading_stmt
+                .query_map(params![node_id], |row| row.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .find(|heading| compact_text(heading) == compact_heading)
+                .unwrap_or(compact_heading);
+            let score = (-rank).max(f64::EPSILON);
+            *scores.entry((node_id, heading)).or_insert(0.0) += score;
+        }
+    }
+    if scores.is_empty() {
+        for token in &tokens {
+            let stripped = strip_josa(token);
+            let needle = if stripped.chars().count() >= 2 {
+                stripped
+            } else {
+                token.clone()
+            };
+            let pattern = format!("%{}%", escape_like(&needle.to_lowercase()));
+            let mut stmt = conn.prepare(
+                "SELECT node_id, heading FROM sections
+                 WHERE lower(heading) LIKE ?1 ESCAPE '!'
+                    OR lower(body) LIKE ?1 ESCAPE '!'",
+            )?;
+            let mut rows = stmt.query(params![pattern])?;
+            while let Some(row) = rows.next()? {
+                let node_id: String = row.get(0)?;
+                if !visible.contains(&node_id) {
+                    continue;
+                }
+                let heading: String = row.get(1)?;
+                *scores.entry((node_id, heading)).or_insert(0.0) += LIKE_WEIGHT;
+            }
+        }
+    }
+    let mut scored: Vec<((String, String), f64)> = scores.into_iter().collect();
+    scored.sort_by(|((a_id, a_head), a_score), ((b_id, b_head), b_score)| {
+        b_score
+            .partial_cmp(a_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a_id.cmp(b_id))
+            .then_with(|| a_head.cmp(b_head))
+    });
+    let mut hits = Vec::new();
+    for ((node_id, heading), score) in scored.into_iter().take(limit) {
+        hits.push(SectionHit {
+            node_id: NodeId::parse(&node_id)?,
+            heading,
+            score,
+        });
+    }
+    Ok(hits)
 }
 
 fn search_connection(
@@ -581,13 +722,16 @@ fn initialize_connection(conn: &Connection) -> Result<(), IndexError> {
     let table_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
          WHERE type = 'table'
-           AND name IN ('files', 'nodes', 'edges', 'nodes_fts_word', 'nodes_fts_trigram')",
+           AND name IN (
+               'files', 'nodes', 'edges', 'nodes_fts_word', 'nodes_fts_trigram',
+               'sections', 'sections_fts'
+           )",
         [],
         |row| row.get(0),
     )?;
-    if table_count != 5 {
+    if table_count != 7 {
         return Err(IndexError::Corrupt(format!(
-            "expected 5 index tables, found {table_count}"
+            "expected 7 index tables, found {table_count}"
         )));
     }
     Ok(())
@@ -655,6 +799,49 @@ fn query_tokens(query: &str) -> Vec<String> {
         .filter(|token| !token.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+#[cfg(feature = "kiwi")]
+pub(crate) fn kiwi_content_tokens(text: &str) -> Vec<String> {
+    use std::cell::RefCell;
+    struct State {
+        attempted: bool,
+        kiwi: Option<kiwi_rs::Kiwi>,
+    }
+    thread_local! {
+        static ANALYZER: RefCell<State> = const {
+            RefCell::new(State {
+                attempted: false,
+                kiwi: None,
+            })
+        };
+    }
+    ANALYZER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if !state.attempted {
+            state.attempted = true;
+            state.kiwi = kiwi_rs::Kiwi::init().ok();
+        }
+        let Some(kiwi) = state.kiwi.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(tokens) = kiwi.tokenize(text) else {
+            return Vec::new();
+        };
+        tokens
+            .into_iter()
+            .filter(|token| {
+                token.form.chars().count() >= 2
+                    && (token.tag.starts_with('N')
+                        || token.tag.starts_with('V')
+                        || token.tag.starts_with('M')
+                        || token.tag.starts_with('R')
+                        || token.tag == "SL"
+                        || token.tag == "SH")
+            })
+            .map(|token| token.form.to_lowercase())
+            .collect()
+    })
 }
 
 pub(crate) fn strip_josa(token: &str) -> String {
@@ -837,6 +1024,11 @@ fn delete_node_data(conn: &Connection, node_id: &str) -> Result<(), IndexError> 
         "DELETE FROM nodes_fts_trigram WHERE node_id = ?1",
         params![node_id],
     )?;
+    conn.execute("DELETE FROM sections WHERE node_id = ?1", params![node_id])?;
+    conn.execute(
+        "DELETE FROM sections_fts WHERE node_id = ?1",
+        params![node_id],
+    )?;
     Ok(())
 }
 
@@ -885,7 +1077,13 @@ fn index_node(conn: &Transaction<'_>, node: &KnowledgeNode) -> Result<(), IndexE
         )?;
     }
 
-    let entities_text = node.entities.join(" ");
+    let topics_text = node
+        .topics
+        .iter()
+        .map(|topic| topic.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let entities_text = format!("{} {}", node.entities.join(" "), topics_text);
     conn.execute(
         "INSERT INTO nodes_fts_word (node_id, title, summary, entities, body)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -902,6 +1100,19 @@ fn index_node(conn: &Transaction<'_>, node: &KnowledgeNode) -> Result<(), IndexE
             compact_text(&node.body),
         ],
     )?;
+    for (ord, (heading, body)) in markdown_sections(&node.title, &node.body)
+        .into_iter()
+        .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO sections (node_id, ord, heading, body) VALUES (?1, ?2, ?3, ?4)",
+            params![id, ord as i64, heading, body],
+        )?;
+        conn.execute(
+            "INSERT INTO sections_fts (node_id, heading, body) VALUES (?1, ?2, ?3)",
+            params![id, compact_text(&heading), compact_text(&body),],
+        )?;
+    }
     Ok(())
 }
 

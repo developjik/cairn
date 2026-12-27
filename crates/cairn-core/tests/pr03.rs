@@ -522,3 +522,122 @@ fn search_excludes_retired_nodes_and_readonly_matches_index() {
     let fallback_ids: Vec<_> = fallback.iter().map(|hit| hit.node_id.clone()).collect();
     assert_eq!(fallback_ids, vec![active.id]);
 }
+
+#[test]
+fn bench_topic_routing_accuracy_1000_nodes() {
+    let (_directory, vault) = test_vault();
+    let topics = [
+        "예약 정책",
+        "재고 관리",
+        "주문 처리",
+        "반품 절차",
+        "배송 규정",
+        "출고 검수",
+        "입고 등록",
+        "파손 격리",
+        "가용 수량",
+        "안전 재고",
+        "예약 확정",
+        "재고 실사",
+        "주문 취소",
+        "반품 회수",
+        "배송 지연",
+        "출고 지시",
+        "입고 검수",
+        "파손 보상",
+        "가용 재고",
+        "안전 점검",
+    ];
+    let mut node_topics = std::collections::BTreeMap::new();
+    for position in 0..1000_usize {
+        let topic = topics[position % topics.len()];
+        let topic_slug = format!("topic-{:02}", position % topics.len());
+        let title = format!("{topic} 문서 {position:04}");
+        let summary = format!("{topic}에 대한 절차와 기준을 정리한다. 번호 {position}.");
+        let body = format!("{topic}을 처리하는 방법과 예외 조건을 설명한다. 문서 {position}.");
+        let mut node = make_node(&title, &summary, &body, Vec::new());
+        node.topics = vec![TopicSlug::parse(&topic_slug).expect("topic")];
+        node.entities = Vec::new();
+        node_topics.insert(node.id.clone(), topic_slug);
+        vault.write_node(&node).expect("write routing node");
+    }
+    index::sync(&vault).expect("index routing nodes");
+    let index = SearchIndex::open(vault.root()).expect("open routing index");
+
+    let mut routed_at_12 = 0_usize;
+    let mut top1 = 0_usize;
+    let mut timings = Vec::new();
+    for (topic_index, topic) in topics.iter().enumerate() {
+        let expected_topic = format!("topic-{topic_index:02}");
+        let query = if topic_index % 2 == 0 {
+            format!("{topic}을")
+        } else {
+            format!("{}은", topic.replace(' ', ""))
+        };
+        let start = Instant::now();
+        let hits = index.search(&query, 12).expect("routing search");
+        timings.push(start.elapsed());
+        let hit_topics: Vec<&str> = hits
+            .iter()
+            .filter_map(|hit| node_topics.get(&hit.node_id).map(String::as_str))
+            .collect();
+        if hit_topics.iter().any(|slug| *slug == expected_topic) {
+            routed_at_12 += 1;
+        }
+        if hit_topics
+            .first()
+            .is_some_and(|slug| *slug == expected_topic)
+        {
+            top1 += 1;
+        }
+    }
+    timings.sort();
+    let p95 = timings[(timings.len() * 95).div_ceil(100).saturating_sub(1)];
+    let recall = routed_at_12 as f64 / topics.len() as f64;
+    let top1_rate = top1 as f64 / topics.len() as f64;
+    println!(
+        "bench_topic_routing_accuracy_1000_nodes recall_at_12={:.2} top1={:.2} queries={} p95_ms={:.2}",
+        recall,
+        top1_rate,
+        topics.len(),
+        p95.as_secs_f64() * 1000.0
+    );
+    assert!(
+        recall >= 0.9,
+        "topic routing recall@12 dropped to {recall:.2}"
+    );
+    assert!(p95 < Duration::from_millis(50), "routing P95 took {p95:?}");
+}
+
+#[test]
+fn section_search_and_topic_context_index_are_available() {
+    let (_directory, vault) = test_vault();
+    let mut node = make_node(
+        "주제 없는 문서",
+        "별도 요약",
+        "# 부분 예약\n\n재고가 부족하면 부분 예약한다.",
+        Vec::new(),
+    );
+    node.topics = vec![TopicSlug::parse("hidden-topic").expect("topic")];
+    node.entities = Vec::new();
+    vault.write_node(&node).expect("write section node");
+    index::sync(&vault).expect("sync sections");
+
+    let search_index = SearchIndex::open(vault.root()).expect("open index");
+    let sections = search_index
+        .search_sections("부분 예약", 5)
+        .expect("search sections");
+    assert!(
+        sections
+            .iter()
+            .any(|section| section.node_id == node.id && section.heading.contains("부분 예약")),
+        "sections: {sections:?}"
+    );
+    let topic_hits = search_index
+        .search("hidden-topic", 10)
+        .expect("topic search");
+    assert!(
+        topic_hits.iter().any(|hit| hit.node_id == node.id),
+        "topic context should be indexed: {topic_hits:?}"
+    );
+}

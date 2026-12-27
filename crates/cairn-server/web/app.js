@@ -561,6 +561,18 @@
         .map((citation) => `<button class="cite-link" type="button" data-source="${esc(citation.source_id)}" data-anchor="${esc(citation.anchor)}">${esc(shortId(citation.source_id))} · ${esc(citation.anchor)}</button>`)
         .join('');
       const statusText = statusLabel(node);
+      const backlinks = (data.backlinks || {})[node.id] || [];
+      const mentions = (data.unlinked_mentions || {})[node.id] || [];
+      const backlinkHtml = backlinks.length
+        ? `<div class="relation-row"><span class="muted small">백링크</span>${backlinks
+            .map((item) => `<span class="badge">← ${esc(item.title)} · ${esc(item.rel)}</span>`)
+            .join('')}</div>`
+        : '';
+      const mentionHtml = mentions.length
+        ? `<div class="relation-row"><span class="muted small">링크 없는 언급</span>${mentions
+            .map((item) => `<span class="badge warn">${esc(item.title)}</span>`)
+            .join('')}</div>`
+        : '';
       return `
         <article class="node-card" data-node-id="${esc(node.id)}">
           <div class="node-card-head">
@@ -571,6 +583,8 @@
           </div>
           <p class="node-summary">${esc(node.summary || '')}</p>
           <div class="citation-row">${citations || '<span class="muted small">인용 없음</span>'}</div>
+          ${backlinkHtml}
+          ${mentionHtml}
           ${node.body ? `<details style="margin-top:8px"><summary class="muted small" style="cursor:pointer">본문 읽기</summary><pre class="map-md" style="margin-top:6px">${esc(node.body)}</pre></details>` : ''}
         </article>`;
     }).join('');
@@ -1102,6 +1116,9 @@
       for (const topic of sets.highlightTopics) {
         parts.push(`<span class="trace-chip accent">주제 ${esc(slugTitle(topic))}</span>`);
       }
+      for (const section of (sets.trace.matched_sections || []).slice(0, 3)) {
+        parts.push(`<span class="trace-chip">섹션 ${esc(section)}</span>`);
+      }
       const readCount = sets.trace.read_nodes?.length || 0;
       const candidateCount = sets.trace.candidate_nodes?.length || 0;
       parts.push(`<span class="trace-chip">후보 ${candidateCount} → 읽음 ${readCount} → 인용 ${sets.used.size}</span>`);
@@ -1117,13 +1134,31 @@
     card?.classList.remove('hidden');
     const body = $('#answer-body');
     body.innerHTML = renderMarkdown(result.answer_markdown || '');
+    const verification = result.verification || [];
+    const failedClaims = verification.filter((check) => !check.verified);
     const note = $('#answer-model-note');
     if (note) {
-      note.textContent = result.error
+      const base = result.error
         ? `AI 오류 · ${result.error}`
         : result.trace?.answer_ai_used
           ? 'AI 종합 · 원본 대조 완료'
           : '저장된 근거 요약';
+      note.textContent = verification.length
+        ? `${base} · 문장 검증 ${verification.length - failedClaims.length}/${verification.length}`
+        : base;
+    }
+    const claimBanner = $('#claim-check');
+    const claimList = $('#claim-list');
+    if (claimBanner && claimList) {
+      if (failedClaims.length) {
+        claimBanner.classList.remove('hidden');
+        claimList.innerHTML = failedClaims
+          .map((check) => `<li>${esc(check.sentence)} <span class="muted small">(${esc(check.reason || '검증 실패')})</span></li>`)
+          .join('');
+      } else {
+        claimBanner.classList.add('hidden');
+        claimList.innerHTML = '';
+      }
     }
     const gaps = result.gaps || [];
     const banner = $('#gaps-banner');
@@ -1366,6 +1401,20 @@
     }
   }
 
+  async function recoverVault() {
+    try {
+      const report = await api('/api/recover', { method: 'POST', body: {} });
+      if (report.recovered) {
+        toast(`미커밋 변경을 복구 커밋 ${shortId(report.commit)}로 마무리했습니다.`);
+      } else {
+        toast('복구할 컴파일 변경이 없습니다.');
+      }
+      await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
   async function syncVault() {
     const button = $('#sync-button');
     if (button) button.disabled = true;
@@ -1466,6 +1515,7 @@
       }
     });
     $('#sync-button')?.addEventListener('click', syncVault);
+    $('#recover-button')?.addEventListener('click', recoverVault);
     $('#failed-queue-list')?.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-queue-action]');
       if (!button) return;

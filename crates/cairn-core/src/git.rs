@@ -1,7 +1,7 @@
 use crate::domain::{ConflictId, NodeId, SourceId};
 use crate::index::{self, IndexError, SyncReport as IndexSyncReport};
 use crate::map_gen::{self, MapError};
-use crate::vault::{Vault, VaultError, atomic_write};
+use crate::vault::{Vault, VaultError, atomic_write, parse_node_document};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -34,6 +34,10 @@ pub enum GitError {
     RevertConflict {
         commit: String,
         files: Vec<String>,
+    },
+    MergeConflict {
+        path: String,
+        message: String,
     },
 }
 
@@ -68,6 +72,9 @@ impl fmt::Display for GitError {
                 "cannot revert commit {commit} because of conflicts: {}",
                 files.join(", ")
             ),
+            Self::MergeConflict { path, message } => {
+                write!(f, "cannot auto-resolve merge conflict at {path}: {message}")
+            }
         }
     }
 }
@@ -379,6 +386,13 @@ pub struct RevertReport {
     pub files: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub recovered: bool,
+    pub commit: Option<String>,
+    pub files: Vec<String>,
+}
+
 fn latest_unreverted_compile_commit(root: &Path) -> Result<Option<String>, GitError> {
     let log = git_stdout(
         root,
@@ -411,6 +425,77 @@ fn latest_unreverted_compile_commit(root: &Path) -> Result<Option<String>, GitEr
         }
     }
     Ok(None)
+}
+
+fn is_vault_content_path(path: &str) -> bool {
+    ["nodes/", "maps/", "conflicts/", "sources/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn is_derived_path(path: &str) -> bool {
+    ["nodes/", "maps/", "conflicts/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+pub fn dirty_vault_files(root: &Path) -> Result<Vec<String>, GitError> {
+    let status = porcelain_status(root)?;
+    Ok(dirty_files_from_status(&status))
+}
+
+/// Commit leftover nodes, maps, or conflicts from a compile whose git commit
+/// failed before queue cleanup. Sources-only changes are normal pending input
+/// and are not committed. Non-vault files block automatic recovery.
+pub fn recover_pending_compile(vault: &Vault) -> Result<RecoveryReport, GitError> {
+    let root = vault.root();
+    ensure_repo(root)?;
+    if !vault.config().git.auto_commit {
+        return Ok(RecoveryReport {
+            recovered: false,
+            commit: None,
+            files: Vec::new(),
+        });
+    }
+    let files = dirty_vault_files(root)?;
+    if files.is_empty() {
+        return Ok(RecoveryReport {
+            recovered: false,
+            commit: None,
+            files,
+        });
+    }
+    if !files.iter().any(|path| is_derived_path(path))
+        || !files.iter().all(|path| is_vault_content_path(path))
+    {
+        return Ok(RecoveryReport {
+            recovered: false,
+            commit: None,
+            files,
+        });
+    }
+    stage_vault_changes(root)?;
+    let staged = staged_files(root)?;
+    if staged.is_empty() {
+        return Ok(RecoveryReport {
+            recovered: false,
+            commit: None,
+            files,
+        });
+    }
+    run_git_checked(
+        root,
+        &[
+            "commit",
+            "-m",
+            "cairn: recover pending compile\n\nCairn-Batch: compile-recovery\n",
+        ],
+    )?;
+    Ok(RecoveryReport {
+        recovered: true,
+        commit: Some(head_commit(root)?),
+        files: staged,
+    })
 }
 
 pub fn revert_commit(vault: &Vault) -> Result<RevertReport, GitError> {
@@ -494,6 +579,7 @@ pub enum SyncOutcome {
     UpToDate,
     Synced,
     MapConflictsResolved,
+    NodeConflictsResolved,
     ConflictAborted,
 }
 
@@ -505,9 +591,92 @@ pub struct SyncReport {
     pub rebased: bool,
     pub pushed: bool,
     pub resolved_map_conflicts: Vec<String>,
+    #[serde(default)]
+    pub resolved_node_conflicts: Vec<String>,
+    #[serde(default)]
+    pub resolved_conflict_files: Vec<String>,
     pub conflict_files: Vec<String>,
     pub worktree_clean: bool,
     pub index: Option<IndexSyncReport>,
+}
+
+fn is_node_markdown(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("nodes/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest.ends_with(".md")
+}
+
+fn is_conflict_json(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("conflicts/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest.ends_with(".json")
+}
+
+fn git_show_stage(root: &Path, stage: &str, path: &str) -> Result<Option<String>, GitError> {
+    let spec = format!(":{stage}:{path}");
+    let output = run_git(root, &["show", &spec])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(output.stdout).ok())
+}
+
+fn resolve_node_conflict(root: &Path, path: &str) -> Result<(), GitError> {
+    let ours = git_show_stage(root, "2", path)?;
+    let theirs = git_show_stage(root, "3", path)?;
+    let mut candidates: Vec<(u64, u8, String)> = Vec::new();
+    for (rank, text) in [(0_u8, ours), (1_u8, theirs)] {
+        let Some(text) = text else {
+            continue;
+        };
+        if let Ok(node) = parse_node_document(&text) {
+            candidates.push((node.updated_at, rank, text));
+        }
+    }
+    let Some((_, _, chosen)) = candidates
+        .iter()
+        .max_by_key(|(updated_at, rank, _)| (*updated_at, *rank))
+    else {
+        return Err(GitError::MergeConflict {
+            path: path.to_owned(),
+            message: "neither side is a valid node document".to_owned(),
+        });
+    };
+    atomic_write(&root.join(path), chosen.as_bytes())?;
+    Ok(())
+}
+
+fn resolve_conflict_json_conflict(root: &Path, path: &str) -> Result<(), GitError> {
+    let ours = git_show_stage(root, "2", path)?;
+    let theirs = git_show_stage(root, "3", path)?;
+    let mut candidates: Vec<(bool, u64, u8, String)> = Vec::new();
+    for (rank, text) in [(0_u8, ours), (1_u8, theirs)] {
+        let Some(text) = text else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let resolved = value.get("resolution").is_some();
+        let resolved_at = value
+            .pointer("/resolution/resolved_at")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        candidates.push((resolved, resolved_at, rank, text));
+    }
+    let Some((_, _, _, chosen)) = candidates
+        .iter()
+        .max_by_key(|(resolved, resolved_at, rank, _)| (*resolved, *resolved_at, *rank))
+    else {
+        return Err(GitError::MergeConflict {
+            path: path.to_owned(),
+            message: "neither side is valid conflict JSON".to_owned(),
+        });
+    };
+    atomic_write(&root.join(path), chosen.as_bytes())?;
+    Ok(())
 }
 
 pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
@@ -526,6 +695,8 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
     let has_remote_branch = remote_branch_exists(root, &remote, &branch)?;
 
     let mut resolved_map_conflicts = Vec::new();
+    let mut resolved_node_conflicts = Vec::new();
+    let mut resolved_conflict_files = Vec::new();
     if has_remote_branch {
         let pull_args = ["pull", "--rebase", remote.as_str(), branch.as_str()];
         let mut output = run_git(root, &pull_args)?;
@@ -535,15 +706,48 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
             }
             let unmerged = unmerged_files(root)?;
             if !unmerged.is_empty() {
-                if unmerged.iter().all(|path| is_map_markdown(path)) {
-                    merge_map_conflicts(&mut resolved_map_conflicts, &unmerged);
-                    if let Err(error) = map_gen::rebuild_maps(vault) {
-                        let _ = abort_rebase(root);
-                        return Err(GitError::Map(error));
+                let resolvable = unmerged.iter().all(|path| {
+                    is_map_markdown(path) || is_node_markdown(path) || is_conflict_json(path)
+                });
+                if resolvable {
+                    for path in &unmerged {
+                        if is_node_markdown(path) {
+                            if let Err(error) = resolve_node_conflict(root, path) {
+                                let _ = abort_rebase(root);
+                                return Err(error);
+                            }
+                            if !resolved_node_conflicts.contains(path) {
+                                resolved_node_conflicts.push(path.clone());
+                            }
+                        } else if is_conflict_json(path) {
+                            if let Err(error) = resolve_conflict_json_conflict(root, path) {
+                                let _ = abort_rebase(root);
+                                return Err(error);
+                            }
+                            if !resolved_conflict_files.contains(path) {
+                                resolved_conflict_files.push(path.clone());
+                            }
+                        }
                     }
-                    if let Err(error) = run_git_checked(root, &["add", "-A", "--", "maps"]) {
-                        let _ = abort_rebase(root);
-                        return Err(error);
+                    merge_map_conflicts(&mut resolved_map_conflicts, &unmerged);
+                    if !resolved_node_conflicts.is_empty() || !resolved_map_conflicts.is_empty() {
+                        if let Err(error) = map_gen::rebuild_maps(vault) {
+                            let _ = abort_rebase(root);
+                            return Err(GitError::Map(error));
+                        }
+                        if let Err(error) = run_git_checked(root, &["add", "-A", "--", "maps"]) {
+                            let _ = abort_rebase(root);
+                            return Err(error);
+                        }
+                    }
+                    for path in resolved_node_conflicts
+                        .iter()
+                        .chain(resolved_conflict_files.iter())
+                    {
+                        if let Err(error) = run_git_checked(root, &["add", "--", path]) {
+                            let _ = abort_rebase(root);
+                            return Err(error);
+                        }
                     }
                     let continue_args = ["rebase", "--continue"];
                     output = match run_git(root, &continue_args) {
@@ -564,6 +768,8 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
                     rebased: false,
                     pushed: false,
                     resolved_map_conflicts: Vec::new(),
+                    resolved_node_conflicts: Vec::new(),
+                    resolved_conflict_files: Vec::new(),
                     conflict_files: unmerged,
                     worktree_clean,
                     index: None,
@@ -597,7 +803,9 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
         return Err(command_error(&push_args, &push));
     }
     let final_status = porcelain_status(root)?;
-    let outcome = if !resolved_map_conflicts.is_empty() {
+    let outcome = if !resolved_node_conflicts.is_empty() || !resolved_conflict_files.is_empty() {
+        SyncOutcome::NodeConflictsResolved
+    } else if !resolved_map_conflicts.is_empty() {
         SyncOutcome::MapConflictsResolved
     } else if rebased {
         SyncOutcome::Synced
@@ -611,6 +819,8 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
         rebased,
         pushed: true,
         resolved_map_conflicts,
+        resolved_node_conflicts,
+        resolved_conflict_files,
         conflict_files: Vec::new(),
         worktree_clean: final_status.is_empty(),
         index: Some(index_report),

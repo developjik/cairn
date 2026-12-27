@@ -3,8 +3,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use cairn_core::Vault;
 use cairn_core::domain::{
-    CitationAnchor, Confidence, KnowledgeNode, NodeId, NodeKind, NodeStatus, PatchOp, SourceId,
-    TopicSlug, VaultPatch,
+    CitationAnchor, Confidence, Edge, EdgeRel, KnowledgeNode, NodeId, NodeKind, NodeStatus,
+    PatchOp, SourceId, TopicSlug, VaultPatch,
 };
 use cairn_core::gate::normalized_excerpt_hash;
 use cairn_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
@@ -1346,4 +1346,90 @@ async fn queue_retry_and_discard_endpoints_manage_failed_sources() {
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn map_exposes_backlinks_and_unlinked_mentions_and_recover_endpoint_commits() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, |_index, _req| Ok("{}".to_owned()));
+    let root = temp.vault_path();
+    let vault = service.vault();
+    let source = vault
+        .ingest_source("relations.md", b"# relations\n\nbody\n", 1)
+        .expect("ingest source");
+    let mut node_a = node_for_source(
+        &source.id,
+        "# 예약 정책\n\n예약 정책 요약",
+        Some("예약 정책"),
+    );
+    let mut node_b = node_for_source(
+        &source.id,
+        "# 반품 정책\n\n반품 정책 요약",
+        Some("반품 정책"),
+    );
+    node_a.links = vec![Edge {
+        target: node_b.id.clone(),
+        rel: EdgeRel::Supports,
+    }];
+    node_b.body = format!("반품 정책은 {}와 함께 검토한다.", node_a.title);
+    vault.write_node(&node_a).expect("write node a");
+    vault.write_node(&node_b).expect("write node b");
+    assert!(vault_status_dirty(&root));
+
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+    let recovered = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/recover",
+            Some(TOKEN),
+            Some(json_body(json!({}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(recovered.0, StatusCode::OK);
+    assert_eq!(recovered.1["recovered"], true);
+    assert!(recovered.1["commit"].as_str().is_some());
+    assert!(!vault_status_dirty(&root));
+
+    let map = json_response(
+        send(
+            &app,
+            Method::GET,
+            "/api/map?topic=inventory-policy",
+            Some(TOKEN),
+            None,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(map.0, StatusCode::OK);
+    let backlinks = map.1["backlinks"][node_b.id.as_str()]
+        .as_array()
+        .expect("backlinks for node b");
+    assert!(
+        backlinks
+            .iter()
+            .any(|item| item["node_id"] == node_a.id.as_str() && item["rel"] == "supports"),
+        "backlinks: {backlinks:?}"
+    );
+    let mentions = map.1["unlinked_mentions"][node_b.id.as_str()]
+        .as_array()
+        .expect("mentions for node b");
+    assert!(
+        mentions
+            .iter()
+            .any(|item| item["node_id"] == node_a.id.as_str()),
+        "mentions: {mentions:?}"
+    );
+}
+
+fn vault_status_dirty(root: &Path) -> bool {
+    !cairn_core::git::porcelain_status(root)
+        .expect("status")
+        .is_empty()
 }

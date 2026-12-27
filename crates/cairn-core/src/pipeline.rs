@@ -282,6 +282,7 @@ pub enum IngestInput {
     File(PathBuf),
     Url(String),
     Text { name: String, text: String },
+    Bytes { name: String, bytes: Vec<u8> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +419,8 @@ pub struct RetrieveTrace {
     pub route_ai_used: bool,
     #[serde(default)]
     pub answer_ai_used: bool,
+    #[serde(default)]
+    pub matched_sections: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +430,14 @@ pub struct AskCitation {
     pub title: String,
     #[serde(default)]
     pub source_ids: Vec<SourceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCheck {
+    pub sentence: String,
+    pub cited_nodes: Vec<NodeId>,
+    pub verified: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -441,6 +452,8 @@ pub struct AskResult {
     pub vault_ids: Vec<String>,
     #[serde(default)]
     pub citations: Vec<AskCitation>,
+    #[serde(default)]
+    pub verification: Vec<ClaimCheck>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,12 +736,6 @@ impl VaultService {
 
     pub fn vault_map(&self, topic: Option<&str>) -> Result<MapView, PipelineError> {
         let nodes = self.vault.read_nodes()?;
-        let budgets = &self.vault.config().budgets;
-        let build = build_maps(
-            nodes.values(),
-            budgets.root_map_max_tokens,
-            budgets.topic_map_max_tokens,
-        )?;
         let root_path = self.vault.maps_dir().join("MAP.md");
         let root = if root_path.is_file() {
             fs::read_to_string(&root_path).map_err(|error| VaultError::Io {
@@ -736,7 +743,13 @@ impl VaultService {
                 source: error,
             })?
         } else {
-            build.root.clone()
+            let budgets = &self.vault.config().budgets;
+            build_maps(
+                nodes.values(),
+                budgets.root_map_max_tokens,
+                budgets.topic_map_max_tokens,
+            )?
+            .root
         };
         let mut counts: BTreeMap<TopicSlug, usize> = BTreeMap::new();
         for node in nodes.values() {
@@ -811,6 +824,7 @@ impl VaultService {
             IngestInput::Text { name, text } => {
                 self.vault.ingest_source(name, text.as_bytes(), now)?
             }
+            IngestInput::Bytes { name, bytes } => self.vault.ingest_source(name, bytes, now)?,
             IngestInput::Url(url) => {
                 let (name, bytes) = fetch_url(url)?;
                 self.vault.ingest_source(&name, &bytes, now)?
@@ -871,6 +885,10 @@ impl VaultService {
     ) -> Result<CompileResult, PipelineError> {
         self.ensure_writable()?;
         let _lock = self.vault.lock_writes()?;
+        let recovery = git::recover_pending_compile(&self.vault)?;
+        if recovery.recovered {
+            emit_recovery_progress(&progress, &recovery);
+        }
         let mut queue = self.load_queue()?;
         let existing_nodes = self.vault.read_nodes()?;
         let cited: BTreeSet<SourceId> = existing_nodes
@@ -1331,6 +1349,29 @@ impl VaultService {
 
         let (mut hits, mut search_queries) =
             search_question(&index, question, ASK_CANDIDATE_LIMIT)?;
+        let mut matched_sections = Vec::new();
+        for section in index.search_sections(question, 5)? {
+            let Ok(node) = self.vault.read_node(&section.node_id) else {
+                continue;
+            };
+            if matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            ) {
+                continue;
+            }
+            matched_sections.push(format!("{} › {}", node.title, section.heading));
+            if !hits.iter().any(|hit| hit.node_id == section.node_id) {
+                hits.push(SearchHit {
+                    node_id: section.node_id,
+                    title: node.title,
+                    summary: node.summary,
+                    score: section.score,
+                    expanded: false,
+                });
+            }
+        }
+        trace.matched_sections = matched_sections;
         let low_info = hits.is_empty()
             || hits.len() < LOW_INFO_HIT_COUNT
             || hits.iter().all(|hit| hit.expanded);
@@ -1434,6 +1475,7 @@ impl VaultService {
                 error: None,
                 vault_ids,
                 citations: Vec::new(),
+                verification: Vec::new(),
             });
         }
 
@@ -1448,6 +1490,8 @@ impl VaultService {
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
                     let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
+                    let verification =
+                        verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
                     Ok(AskResult {
                         question: question.to_owned(),
                         answer_markdown: answer.answer_markdown,
@@ -1457,6 +1501,7 @@ impl VaultService {
                         error: None,
                         vault_ids,
                         citations,
+                        verification,
                     })
                 }
                 Err(message) => Ok(evidence_fallback(
@@ -1684,6 +1729,12 @@ impl VaultService {
         Ok(git::revert_commit(&self.vault)?)
     }
 
+    pub fn vault_recover(&self) -> Result<git::RecoveryReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        Ok(git::recover_pending_compile(&self.vault)?)
+    }
+
     // ---------------------------------------------------------------------
     // lint / status
     // ---------------------------------------------------------------------
@@ -1780,7 +1831,7 @@ impl VaultService {
             issues.push(format!("{} open conflict(s)", status.open_conflicts));
         }
         if status.git.is_repo && status.git.dirty {
-            issues.push("git worktree has uncommitted changes".to_owned());
+            issues.push("git worktree has uncommitted changes; recover pending compile changes or commit manually".to_owned());
         }
         for node in nodes.values() {
             if node.citations.is_empty() && !matches!(node.status, NodeStatus::Superseded { .. }) {
@@ -1814,6 +1865,30 @@ impl VaultService {
 // -------------------------------------------------------------------------
 // queue and compile helpers
 // -------------------------------------------------------------------------
+
+fn emit_recovery_progress(progress: &Option<CompileProgressSink>, recovery: &git::RecoveryReport) {
+    if let Some(sink) = progress {
+        let message = match recovery.commit.as_deref() {
+            Some(commit) => format!(
+                "이전 미커밋 컴파일 변경을 복구 커밋 {}로 마무리했습니다.",
+                &commit[..commit.len().min(10)]
+            ),
+            None => "이전 미커밋 컴파일 변경을 복구했습니다.".to_owned(),
+        };
+        sink(CompileProgress {
+            stage: 4,
+            key: "git_commit",
+            label: "Git 커밋",
+            status: "done",
+            message,
+            data: serde_json::json!({
+                "recovered": true,
+                "commit": recovery.commit,
+                "files": recovery.files,
+            }),
+        });
+    }
+}
 
 fn mark_queue_failure(
     queue: &mut QueueFile,
@@ -1888,6 +1963,10 @@ fn build_batches(
 
 fn lexical_tokens(text: &str) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
+    #[cfg(feature = "kiwi")]
+    for token in crate::index::kiwi_content_tokens(text) {
+        tokens.insert(token);
+    }
     for raw in text.split(|ch: char| !ch.is_alphanumeric()) {
         let lowered = raw.to_lowercase();
         if lowered.chars().count() < 2 {
@@ -2486,9 +2565,11 @@ fn evidence_fallback(
     }
     trace.used_nodes = used_nodes.clone();
     let citations = citations_for(vault_id, nodes, &used_nodes);
+    let answer_markdown = lines.join("\n");
+    let verification = verify_answer_claims(&answer_markdown, nodes, &[]);
     AskResult {
         question: question.to_owned(),
-        answer_markdown: lines.join("\n"),
+        answer_markdown,
         used_nodes,
         gaps: vec![
             "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
@@ -2497,7 +2578,126 @@ fn evidence_fallback(
         error,
         vault_ids: vault_ids.to_vec(),
         citations,
+        verification,
     }
+}
+
+fn split_markdown_sentences(markdown: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut in_code = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.starts_with('#') {
+            continue;
+        }
+        let content = trimmed
+            .trim_start_matches(['-', '*', '>', ' '])
+            .trim_start()
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .trim_start_matches('.')
+            .trim_start();
+        if content.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = content.chars().collect();
+        let mut current = String::new();
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            current.push(ch);
+            index += 1;
+            if matches!(ch, '.' | '?' | '!') {
+                let mut lookahead = index;
+                while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                    lookahead += 1;
+                }
+                if lookahead < chars.len()
+                    && chars[lookahead] == '['
+                    && let Some(close_offset) =
+                        chars[lookahead..].iter().position(|value| *value == ']')
+                {
+                    let close = lookahead + close_offset;
+                    let marker: String = chars[lookahead..=close].iter().collect();
+                    if marker.chars().count() >= 8 && marker.contains(':') {
+                        for value in &chars[index..=close] {
+                            current.push(*value);
+                        }
+                        index = close + 1;
+                    }
+                }
+                let sentence = current.trim().to_owned();
+                if sentence.chars().count() >= 6 {
+                    sentences.push(sentence);
+                }
+                current.clear();
+            }
+        }
+        let sentence = current.trim().to_owned();
+        if sentence.chars().count() >= 6 {
+            sentences.push(sentence);
+        }
+    }
+    sentences
+}
+
+fn verify_answer_claims(
+    answer_markdown: &str,
+    nodes: &[KnowledgeNode],
+    evidence: &[SourceEvidence],
+) -> Vec<ClaimCheck> {
+    let mut texts: BTreeMap<NodeId, String> = BTreeMap::new();
+    for node in nodes {
+        let mut text = format!("{} {} {}", node.title, node.summary, node.body);
+        for citation in &node.citations {
+            for item in evidence {
+                if item.source_id == citation.source_id {
+                    text.push(' ');
+                    text.push_str(&item.excerpt);
+                }
+            }
+        }
+        texts.insert(node.id.clone(), text);
+    }
+    let mut checks = Vec::new();
+    for sentence in split_markdown_sentences(answer_markdown) {
+        let mut cited_nodes = Vec::new();
+        for node_id in extract_node_ids(&sentence) {
+            if !cited_nodes.contains(&node_id) && texts.contains_key(&node_id) {
+                cited_nodes.push(node_id);
+            }
+        }
+        if cited_nodes.is_empty() {
+            checks.push(ClaimCheck {
+                sentence,
+                cited_nodes,
+                verified: false,
+                reason: Some("no read node citation".to_owned()),
+            });
+            continue;
+        }
+        let sentence_tokens = lexical_tokens(&sentence);
+        let verified = cited_nodes.iter().any(|node_id| {
+            texts.get(node_id).is_some_and(|text| {
+                let node_tokens = lexical_tokens(text);
+                !sentence_tokens.is_disjoint(&node_tokens)
+            })
+        });
+        checks.push(ClaimCheck {
+            sentence,
+            cited_nodes,
+            verified,
+            reason: if verified {
+                None
+            } else {
+                Some("no lexical overlap with cited node evidence".to_owned())
+            },
+        });
+    }
+    checks
 }
 
 fn citations_for(vault_id: &str, nodes: &[KnowledgeNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
@@ -2875,6 +3075,7 @@ pub fn vault_ask_multi(
             error: None,
             vault_ids,
             citations: Vec::new(),
+            verification: Vec::new(),
         });
     }
 
@@ -2906,6 +3107,10 @@ pub fn vault_ask_multi(
                 trace.answer_ai_used = true;
                 trace.used_nodes = answer.used_nodes.clone();
                 let citations = multi_citations_for(&merged, &answer.used_nodes);
+                let flat_nodes: Vec<KnowledgeNode> =
+                    merged.iter().map(|item| item.node.clone()).collect();
+                let verification =
+                    verify_answer_claims(&answer.answer_markdown, &flat_nodes, &evidence);
                 Ok(AskResult {
                     question: question.to_owned(),
                     answer_markdown: answer.answer_markdown,
@@ -2915,6 +3120,7 @@ pub fn vault_ask_multi(
                     error: None,
                     vault_ids,
                     citations,
+                    verification,
                 })
             }
             Err(message) => Ok(multi_evidence_fallback(
@@ -3229,9 +3435,12 @@ fn multi_evidence_fallback(
     }
     trace.used_nodes = used_nodes.clone();
     let citations = multi_citations_for(nodes, &used_nodes);
+    let answer_markdown = lines.join("\n");
+    let flat_nodes: Vec<KnowledgeNode> = nodes.iter().map(|item| item.node.clone()).collect();
+    let verification = verify_answer_claims(&answer_markdown, &flat_nodes, &[]);
     AskResult {
         question: question.to_owned(),
-        answer_markdown: lines.join("\n"),
+        answer_markdown,
         used_nodes,
         gaps: vec![
             "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
@@ -3240,6 +3449,7 @@ fn multi_evidence_fallback(
         error,
         vault_ids: vault_ids.to_vec(),
         citations,
+        verification,
     }
 }
 

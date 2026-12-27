@@ -170,12 +170,15 @@ pub fn plan_map_writes(
     )?;
     let mut files = Vec::new();
     for (topic, content) in &build.topic_maps {
-        files.push((
-            vault.maps_dir().join(format!("{topic}.md")),
-            content.as_bytes().to_vec(),
-        ));
+        let path = vault.maps_dir().join(format!("{topic}.md"));
+        if fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            files.push((path, content.as_bytes().to_vec()));
+        }
     }
-    files.push((vault.maps_dir().join("MAP.md"), build.root.into_bytes()));
+    let root_path = vault.maps_dir().join("MAP.md");
+    if fs::read_to_string(&root_path).ok().as_deref() != Some(build.root.as_str()) {
+        files.push((root_path, build.root.into_bytes()));
+    }
     let removals = stale_topic_maps(vault, &build.topic_maps)?;
     Ok(MapWritePlan {
         files,
@@ -236,7 +239,9 @@ pub fn validate_maps(vault: &Vault) -> Result<MapReport, MapError> {
 }
 
 pub fn write_map_plan(plan: &MapWritePlan) -> Result<(), MapError> {
-    atomic_write_batch(&plan.files)?;
+    if !plan.files.is_empty() {
+        atomic_write_batch(&plan.files)?;
+    }
     for path in &plan.removals {
         fs::remove_file(path).map_err(|error| VaultError::Io {
             path: path.clone(),

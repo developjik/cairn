@@ -166,6 +166,9 @@ impl From<PipelineError> for ApiError {
     fn from(error: PipelineError) -> Self {
         let status = match &error {
             PipelineError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            PipelineError::Vault(cairn_core::vault::VaultError::Domain(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             PipelineError::NotFound(_) | PipelineError::VaultNotFound { .. } => {
                 StatusCode::NOT_FOUND
             }
@@ -214,6 +217,19 @@ struct EdgeView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct LinkView {
+    node_id: String,
+    title: String,
+    rel: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MentionView {
+    node_id: String,
+    title: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct MapResponse {
     root: String,
     root_tokens: usize,
@@ -222,6 +238,8 @@ struct MapResponse {
     topics: Vec<TopicCard>,
     nodes: Vec<KnowledgeNode>,
     edges: Vec<EdgeView>,
+    backlinks: BTreeMap<String, Vec<LinkView>>,
+    unlinked_mentions: BTreeMap<String, Vec<MentionView>>,
     open_conflicts: usize,
     generated_at: u64,
 }
@@ -455,6 +473,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/lint", get(get_lint))
         .route("/api/health", get(get_health))
         .route("/api/revert", post(post_revert))
+        .route("/api/recover", post(post_recover))
         .route("/api/events", get(get_events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
@@ -541,6 +560,15 @@ fn truncate_chars(value: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn edge_rel_label(rel: &EdgeRel) -> &'static str {
+    match rel {
+        EdgeRel::Supports => "supports",
+        EdgeRel::Contradicts => "contradicts",
+        EdgeRel::RelatesTo => "relates_to",
+        EdgeRel::DependsOn => "depends_on",
+    }
 }
 
 fn build_map_response(
@@ -632,6 +660,66 @@ fn build_map_response(
         })
         .collect();
 
+    let mut backlinks: BTreeMap<String, Vec<LinkView>> = BTreeMap::new();
+    for node in &nodes {
+        if !visible(node) {
+            continue;
+        }
+        for link in &node.links {
+            let Some(target) = nodes_map.get(&link.target) else {
+                continue;
+            };
+            if !visible(target) {
+                continue;
+            }
+            let rel = edge_rel_label(&link.rel).to_owned();
+            let entry = backlinks.entry(target.id.as_str().to_owned()).or_default();
+            if !entry
+                .iter()
+                .any(|item| item.node_id == node.id.as_str() && item.rel == rel)
+            {
+                entry.push(LinkView {
+                    node_id: node.id.as_str().to_owned(),
+                    title: node.title.clone(),
+                    rel,
+                });
+            }
+        }
+    }
+    let mut unlinked_mentions: BTreeMap<String, Vec<MentionView>> = BTreeMap::new();
+    if let Some(selected) = topic {
+        for node in &nodes {
+            if !visible(node) || !node.topics.iter().any(|slug| slug.as_str() == selected) {
+                continue;
+            }
+            let text = format!("{} {}", node.summary, node.body).to_lowercase();
+            let mut mentions = Vec::new();
+            for other in &nodes {
+                if other.id == node.id || !visible(other) || other.title.chars().count() < 2 {
+                    continue;
+                }
+                if node.links.iter().any(|link| link.target == other.id) {
+                    continue;
+                }
+                let title_lower = other.title.to_lowercase();
+                if text.contains(&title_lower)
+                    && !mentions
+                        .iter()
+                        .any(|item: &MentionView| item.node_id == other.id.as_str())
+                {
+                    mentions.push(MentionView {
+                        node_id: other.id.as_str().to_owned(),
+                        title: other.title.clone(),
+                    });
+                }
+            }
+            mentions.truncate(8);
+            if !mentions.is_empty() {
+                unlinked_mentions.insert(node.id.as_str().to_owned(), mentions);
+            }
+        }
+    }
+
     Ok(MapResponse {
         root: view.root,
         root_tokens: view.root_tokens,
@@ -640,6 +728,8 @@ fn build_map_response(
         topics,
         nodes,
         edges,
+        backlinks,
+        unlinked_mentions,
         open_conflicts: conflicts.open.len(),
         generated_at: now_unix(),
     })
@@ -799,7 +889,7 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|error| ApiError::bad_request(format!("invalid multipart body: {error}")))?;
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut text: Option<String> = None;
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
@@ -819,12 +909,7 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
                 .bytes()
                 .await
                 .map_err(|error| ApiError::bad_request(format!("failed to read file: {error}")))?;
-            let content = String::from_utf8(bytes.to_vec()).map_err(|_| {
-                ApiError::bad_request(format!(
-                    "uploaded file {uploaded_name} is not valid UTF-8 text"
-                ))
-            })?;
-            files.push((uploaded_name, content));
+            files.push((uploaded_name, bytes.to_vec()));
         } else if field_name == "text" || field_name == "content" {
             text =
                 Some(field.text().await.map_err(|error| {
@@ -847,9 +932,9 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
 
     let mut inputs = Vec::new();
     for (file_name, content) in files {
-        inputs.push(IngestInput::Text {
+        inputs.push(IngestInput::Bytes {
             name: file_name,
-            text: content,
+            bytes: content,
         });
     }
     if let Some(text) = text {
@@ -1312,6 +1397,13 @@ async fn post_sync(State(state): State<AppState>) -> Result<Json<git::SyncReport
 
 async fn post_revert(State(state): State<AppState>) -> Result<Json<git::RevertReport>, ApiError> {
     let report = run_blocking(&state, |service| service.vault_revert()).await?;
+    Ok(Json(report))
+}
+
+async fn post_recover(
+    State(state): State<AppState>,
+) -> Result<Json<git::RecoveryReport>, ApiError> {
+    let report = run_blocking(&state, |service| service.vault_recover()).await?;
     Ok(Json(report))
 }
 

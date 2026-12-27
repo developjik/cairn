@@ -194,6 +194,10 @@
                   <strong>저장소에서 확인되지 않은 내용</strong>
                   <ul id="gaps-list"></ul>
                 </div>
+                <div id="claim-check" class="gaps-banner hidden" data-testid="claim-check">
+                  <strong>인용 검증이 약한 문장</strong>
+                  <ul id="claim-list"></ul>
+                </div>
                 <div id="used-nodes" class="used-nodes"></div>
               </div>
               <div id="ask-empty" class="empty-state small">
@@ -223,6 +227,7 @@
             <p class="muted">열린 모순을 좌우 비교로 검토하고 결정적 해소 커밋을 남깁니다.</p>
           </div>
           <div class="actions">
+            <button id="recover-button" class="btn ghost" type="button">미커밋 복구</button>
             <button id="sync-button" class="btn" type="button">Git 동기화</button>
             <button id="review-refresh" class="btn ghost" type="button">새로고침</button>
           </div>

@@ -614,3 +614,23 @@ fn generated_maps_are_deterministic() {
     assert!(files.contains("MAP.md"));
     assert!(!root.is_empty());
 }
+
+#[test]
+fn map_writes_are_incremental_when_content_is_unchanged() {
+    let (_directory, vault) = test_vault();
+    let source_id = ingest_fixture(&vault);
+    for index in 0..3_u64 {
+        let node = make_node(&source_id, &format!("topic-{:02}", index), index + 1);
+        vault.write_node(&node).expect("write node");
+    }
+    let nodes = vault.read_nodes().expect("read nodes");
+    let first = cairn_core::map_gen::plan_map_writes(&vault, &nodes).expect("first plan");
+    assert!(!first.files.is_empty());
+    cairn_core::map_gen::write_map_plan(&first).expect("write first plan");
+    let second = cairn_core::map_gen::plan_map_writes(&vault, &nodes).expect("second plan");
+    assert!(
+        second.files.is_empty(),
+        "unchanged maps should not be rewritten: {:?}",
+        second.files
+    );
+}
