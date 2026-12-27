@@ -8,10 +8,10 @@
 
 | 지표 | 측정값 | 프로브 | 실패 기준 | 판정 |
 | --- | --- | --- | --- | --- |
-| 클린 릴리스 빌드 시간 | 0.275s | `rm -rf target/release && time cargo build --release -p ks-app` | 릴리스 빌드 실패 | 통과 |
-| 단일 바이너리 크기 | 360,048 bytes (352K) | `ls -lh target/release/ks` | 20MB 초과 | 통과 |
+| 클린 릴리스 빌드 시간 | 0.275s | `rm -rf target/release && time cargo build --release -p cairn-app` | 릴리스 빌드 실패 | 통과 |
+| 단일 바이너리 크기 | 360,048 bytes (352K) | `ls -lh target/release/cairn` | 20MB 초과 | 통과 |
 
-`target/release/ks --version`은 `ks 0.1.0`을 출력하고 종료 코드 0으로 끝난다.
+`target/release/cairn --version`은 `cairn 0.2.0`을 출력하고 종료 코드 0으로 끝난다.
 
 ## PR-02 ~ PR-09 측정 요약 (2026-12-27, macOS arm64, Rust 1.99.1)
 

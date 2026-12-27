@@ -1,0 +1,2985 @@
+//! Orchestration pipeline for the eight core Vault operations.
+//!
+//! Every caller (CLI, HTTP, MCP) goes through [`VaultService`]. The service owns
+//! the on-disk queue (`.cairn/queue.json`), the deterministic commit gate, index
+//! refresh, Git commits, and the three-stage vectorless ask flow.
+
+use crate::domain::{
+    ConflictId, ConflictRecord, KnowledgeNode, NodeId, NodeStatus, PatchOp, SourceId, SourceRecord,
+    TopicSlug, VaultPatch,
+};
+use crate::gate::{self, GateError};
+use crate::git::{self, CommitBatch, GitError};
+use crate::index::{self, IndexError, SearchHit, SearchIndex};
+use crate::llm::{
+    CancelFlag, CliKind, CliProvider, LlmError, LlmProvider, LlmRequest, Ollama, OpenAiCompatible,
+    PiProvider, extract_json,
+};
+use crate::map_gen::{self, MapError, approx_tokens, build_maps};
+use crate::registry::Registry;
+use crate::vault::{Vault, VaultError, atomic_write};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_BATCH_SOURCES: usize = 3;
+const MAX_BATCH_CHARS: usize = 24_000;
+const ASK_CANDIDATE_LIMIT: usize = 12;
+const ROUTE_MAP_LIMIT: usize = 3;
+const ROUTE_QUERY_LIMIT: usize = 4;
+const FALLBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const LLM_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_URL_BYTES: usize = 2_000_000;
+const LOW_INFO_HIT_COUNT: usize = 3;
+
+#[derive(Debug)]
+pub enum PipelineError {
+    VaultNotFound { path: PathBuf },
+    Vault(VaultError),
+    Index(IndexError),
+    Gate(GateError),
+    Git(GitError),
+    Llm(LlmError),
+    Map(MapError),
+    InvalidArgument(String),
+    NotFound(String),
+    HttpClient(String),
+    QueueCorrupt { path: PathBuf, message: String },
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VaultNotFound { path } => write!(
+                f,
+                "vault not found at {}; run `cairn init {}` first",
+                path.display(),
+                path.display()
+            ),
+            Self::Vault(error) => write!(f, "{error}"),
+            Self::Index(error) => write!(f, "{error}"),
+            Self::Gate(error) => write!(f, "{error}"),
+            Self::Git(error) => write!(f, "{error}"),
+            Self::Llm(error) => write!(f, "{error}"),
+            Self::Map(error) => write!(f, "{error}"),
+            Self::InvalidArgument(message) => write!(f, "{message}"),
+            Self::NotFound(message) => write!(f, "not found: {message}"),
+            Self::HttpClient(message) => write!(f, "http fetch failed: {message}"),
+            Self::QueueCorrupt { path, message } => {
+                write!(
+                    f,
+                    "compile queue at {} is invalid: {message}",
+                    path.display()
+                )
+            }
+            Self::Json(error) => write!(f, "JSON error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Vault(error) => Some(error),
+            Self::Index(error) => Some(error),
+            Self::Gate(error) => Some(error),
+            Self::Git(error) => Some(error),
+            Self::Llm(error) => Some(error),
+            Self::Map(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<VaultError> for PipelineError {
+    fn from(value: VaultError) -> Self {
+        Self::Vault(value)
+    }
+}
+
+impl From<IndexError> for PipelineError {
+    fn from(value: IndexError) -> Self {
+        Self::Index(value)
+    }
+}
+
+impl From<GateError> for PipelineError {
+    fn from(value: GateError) -> Self {
+        Self::Gate(value)
+    }
+}
+
+impl From<GitError> for PipelineError {
+    fn from(value: GitError) -> Self {
+        Self::Git(value)
+    }
+}
+
+impl From<LlmError> for PipelineError {
+    fn from(value: LlmError) -> Self {
+        Self::Llm(value)
+    }
+}
+
+impl From<MapError> for PipelineError {
+    fn from(value: MapError) -> Self {
+        Self::Map(value)
+    }
+}
+
+impl From<serde_json::Error> for PipelineError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn today_ymd() -> String {
+    let days = (now_unix() / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
+fn user_pi_profile_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".pi").join("agent")
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError> {
+    let config = vault.config();
+    let adapter = if config.llm.primary_adapter.trim().is_empty() {
+        config.llm.fallback_adapter.trim()
+    } else {
+        config.llm.primary_adapter.trim()
+    };
+    match adapter {
+        "pi" => {
+            let profile = config.llm.pi_profile.trim();
+            if profile.is_empty() || profile == "isolated" {
+                let agent_dir = vault.root().join(".cairn").join("pi-agent");
+                Ok(Box::new(PiProvider::new(
+                    agent_dir,
+                    config.llm.provider.clone(),
+                )))
+            } else {
+                let agent_dir = if profile == "user" || profile == "default" {
+                    user_pi_profile_dir()
+                } else {
+                    expand_tilde(profile)
+                };
+                Ok(Box::new(PiProvider::from_user_profile(
+                    agent_dir,
+                    config.llm.provider.clone(),
+                )))
+            }
+        }
+        "claude_cli" => Ok(Box::new(CliProvider::new(CliKind::Claude))),
+        "codex_cli" => Ok(Box::new(CliProvider::new(CliKind::Codex))),
+        "gemini_cli" => Ok(Box::new(CliProvider::new(CliKind::Gemini))),
+        "http" => {
+            let base_url = std::env::var("CAIRN_HTTP_BASE_URL")
+                .or_else(|_| std::env::var("OPENAI_BASE_URL"))
+                .unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+            let mut provider = OpenAiCompatible::new(base_url);
+            if let Ok(api_key) =
+                std::env::var("CAIRN_HTTP_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY"))
+            {
+                provider = provider.with_api_key(api_key);
+            }
+            Ok(Box::new(provider))
+        }
+        "ollama" => {
+            let base_url = std::env::var("CAIRN_OLLAMA_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+            Ok(Box::new(Ollama::new(base_url)))
+        }
+        other => Err(PipelineError::InvalidArgument(format!(
+            "unsupported llm adapter in vault.toml: {other}"
+        ))),
+    }
+}
+
+/// Input accepted by [`VaultService::vault_ingest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestInput {
+    File(PathBuf),
+    Url(String),
+    Text { name: String, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapTopic {
+    pub slug: String,
+    pub node_count: usize,
+    pub map_file: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapView {
+    pub root: String,
+    pub root_tokens: usize,
+    pub topics: Vec<MapTopic>,
+    pub selected_topic: Option<String>,
+    pub topic_content: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSlice {
+    pub source_id: SourceId,
+    pub anchor: String,
+    pub excerpt: String,
+    pub excerpt_hash: String,
+    pub matches_citations: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    Committed,
+    RateLimited,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOutcome {
+    pub batch_index: usize,
+    pub source_ids: Vec<SourceId>,
+    pub status: BatchStatus,
+    pub commit: Option<String>,
+    pub summary: Option<String>,
+    pub created_nodes: Vec<NodeId>,
+    pub updated_nodes: Vec<NodeId>,
+    pub superseded_nodes: Vec<NodeId>,
+    pub conflicts: Vec<ConflictId>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileResult {
+    pub batches: Vec<BatchOutcome>,
+    pub compiled_sources: Vec<SourceId>,
+    pub remaining_pending: usize,
+    pub rate_limited: bool,
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueStatus {
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub source_id: SourceId,
+    pub status: QueueStatus,
+    pub enqueued_at: u64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QueueFile {
+    #[serde(default = "queue_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    entries: Vec<QueueEntry>,
+}
+
+fn queue_schema_version() -> u32 {
+    1
+}
+
+impl Default for QueueFile {
+    fn default() -> Self {
+        Self {
+            schema_version: queue_schema_version(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrieveTrace {
+    #[serde(default)]
+    pub root_map_read: bool,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub selected_maps: Vec<String>,
+    #[serde(default)]
+    pub search_queries: Vec<String>,
+    #[serde(default)]
+    pub candidate_nodes: Vec<NodeId>,
+    #[serde(default)]
+    pub read_nodes: Vec<NodeId>,
+    #[serde(default)]
+    pub used_nodes: Vec<NodeId>,
+    #[serde(default)]
+    pub route_ai_used: bool,
+    #[serde(default)]
+    pub answer_ai_used: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskCitation {
+    pub vault_id: String,
+    pub node_id: NodeId,
+    pub title: String,
+    #[serde(default)]
+    pub source_ids: Vec<SourceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AskResult {
+    pub question: String,
+    pub answer_markdown: String,
+    pub used_nodes: Vec<NodeId>,
+    pub gaps: Vec<String>,
+    pub trace: RetrieveTrace,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub vault_ids: Vec<String>,
+    #[serde(default)]
+    pub citations: Vec<AskCitation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictState {
+    Open,
+    Resolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolutionChoice {
+    AdoptA,
+    AdoptB,
+    Coexist,
+}
+
+impl ConflictResolutionChoice {
+    pub fn parse(value: &str) -> Result<Self, PipelineError> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "adopt-a" | "a" | "adopt_a" => Ok(Self::AdoptA),
+            "adopt-b" | "b" | "adopt_b" => Ok(Self::AdoptB),
+            "coexist" | "conditional-coexist" | "coexist-conditionally" => Ok(Self::Coexist),
+            other => Err(PipelineError::InvalidArgument(format!(
+                "invalid conflict resolution {other}; use adopt-a, adopt-b, or coexist"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictResolutionRecord {
+    pub choice: ConflictResolutionChoice,
+    pub resolved_at: u64,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub winner: Option<NodeId>,
+    #[serde(default)]
+    pub loser: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictView {
+    pub conflict: ConflictRecord,
+    pub state: ConflictState,
+    pub resolution: Option<ConflictResolutionRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictsReport {
+    pub total: usize,
+    pub open: Vec<ConflictView>,
+    pub resolved: Vec<ConflictView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveConflictResult {
+    pub conflict: ConflictView,
+    pub nodes: Vec<NodeId>,
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleNode {
+    pub node_id: NodeId,
+    pub title: String,
+    pub valid_until: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatus {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub dirty: bool,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub vault: String,
+    pub vault_id: String,
+    pub name: String,
+    pub schema_version: u32,
+    pub node_count: usize,
+    pub active_nodes: usize,
+    pub superseded_nodes: usize,
+    pub conflicting_nodes: usize,
+    pub archived_nodes: usize,
+    pub open_conflicts: usize,
+    pub resolved_conflicts: usize,
+    pub pending_queue: usize,
+    pub stale_nodes: Vec<StaleNode>,
+    pub git: GitStatus,
+    pub llm_adapter: String,
+    pub llm_model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintReport {
+    pub status: StatusReport,
+    pub issues: Vec<String>,
+    pub ok: bool,
+}
+
+/// Orchestrates all Vault operations over one opened vault and one LLM adapter.
+pub struct VaultService {
+    vault: Vault,
+    provider: Box<dyn LlmProvider>,
+}
+
+impl VaultService {
+    pub fn init(root: impl AsRef<Path>, name: &str) -> Result<Self, PipelineError> {
+        let vault = Vault::init(root, name)?;
+        let repo = git::ensure_repo(vault.root())?;
+        if repo.initialized {
+            git::stage_vault_changes(vault.root())?;
+            git::commit_staged(vault.root(), "cairn: init vault")?;
+        }
+        let provider = select_provider(&vault)?;
+        Ok(Self { vault, provider })
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, PipelineError> {
+        let root = root.as_ref();
+        if !root.join("vault.toml").is_file() {
+            return Err(PipelineError::VaultNotFound {
+                path: root.to_path_buf(),
+            });
+        }
+        let vault = Vault::open(root)?;
+        let provider = select_provider(&vault)?;
+        Ok(Self { vault, provider })
+    }
+
+    pub fn with_provider(vault: Vault, provider: Box<dyn LlmProvider>) -> Self {
+        Self { vault, provider }
+    }
+
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    pub fn provider_id(&self) -> &'static str {
+        self.provider.id()
+    }
+
+    fn model(&self) -> &str {
+        self.vault.config().llm.model.as_str()
+    }
+
+    fn queue_path(&self) -> PathBuf {
+        self.vault.root().join(".cairn").join("queue.json")
+    }
+
+    fn load_queue(&self) -> Result<QueueFile, PipelineError> {
+        let path = self.queue_path();
+        if !path.is_file() {
+            return Ok(QueueFile::default());
+        }
+        let text = fs::read_to_string(&path).map_err(|error| VaultError::Io {
+            path: path.clone(),
+            source: error,
+        })?;
+        let queue: QueueFile =
+            serde_json::from_str(&text).map_err(|error| PipelineError::QueueCorrupt {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
+        Ok(queue)
+    }
+
+    fn save_queue(&self, queue: &QueueFile) -> Result<(), PipelineError> {
+        let path = self.queue_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| VaultError::Io {
+                path: parent.to_path_buf(),
+                source: error,
+            })?;
+        }
+        let mut serialized = serde_json::to_string_pretty(queue)?;
+        serialized.push('\n');
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn is_pending(&self, source_id: &SourceId) -> Result<bool, PipelineError> {
+        let queue = self.load_queue()?;
+        Ok(queue
+            .entries
+            .iter()
+            .any(|entry| entry.source_id == *source_id && entry.status == QueueStatus::Pending))
+    }
+
+    // ---------------------------------------------------------------------
+    // 1. vault_map
+    // ---------------------------------------------------------------------
+
+    pub fn vault_map(&self, topic: Option<&str>) -> Result<MapView, PipelineError> {
+        let nodes = self.vault.read_nodes()?;
+        let budgets = &self.vault.config().budgets;
+        let build = build_maps(
+            nodes.values(),
+            budgets.root_map_max_tokens,
+            budgets.topic_map_max_tokens,
+        )?;
+        let root_path = self.vault.maps_dir().join("MAP.md");
+        let root = if root_path.is_file() {
+            fs::read_to_string(&root_path).map_err(|error| VaultError::Io {
+                path: root_path.clone(),
+                source: error,
+            })?
+        } else {
+            build.root.clone()
+        };
+        let mut counts: BTreeMap<TopicSlug, usize> = BTreeMap::new();
+        for node in nodes.values() {
+            if !matches!(
+                node.status,
+                NodeStatus::Active | NodeStatus::Conflicting { .. }
+            ) {
+                continue;
+            }
+            for topic in node.topics.iter().collect::<BTreeSet<_>>() {
+                *counts.entry(topic.clone()).or_insert(0) += 1;
+            }
+        }
+        let topics = counts
+            .into_iter()
+            .map(|(slug, node_count)| {
+                let file_name = format!("{slug}.md");
+                let map_file = self
+                    .vault
+                    .maps_dir()
+                    .join(&file_name)
+                    .is_file()
+                    .then_some(file_name);
+                MapTopic {
+                    slug: slug.as_str().to_owned(),
+                    node_count,
+                    map_file,
+                }
+            })
+            .collect();
+
+        let (selected_topic, topic_content) = match topic {
+            Some(raw) => {
+                let parsed = TopicSlug::parse(raw.trim()).map_err(|error| {
+                    PipelineError::InvalidArgument(format!("invalid topic slug: {error}"))
+                })?;
+                let slug = parsed.as_str().to_owned();
+                let path = self.vault.maps_dir().join(format!("{slug}.md"));
+                let content = if path.is_file() {
+                    fs::read_to_string(&path).map_err(|error| VaultError::Io {
+                        path: path.clone(),
+                        source: error,
+                    })?
+                } else {
+                    extract_root_topic_section(&root, &slug)
+                        .ok_or_else(|| PipelineError::NotFound(format!("map topic {slug}")))?
+                };
+                (Some(slug), Some(content))
+            }
+            None => (None, None),
+        };
+
+        Ok(MapView {
+            root_tokens: approx_tokens(&root),
+            root,
+            topics,
+            selected_topic,
+            topic_content,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. vault_ingest
+    // ---------------------------------------------------------------------
+
+    pub fn vault_ingest(&self, input: &IngestInput) -> Result<SourceRecord, PipelineError> {
+        let now = now_unix();
+        let record = match input {
+            IngestInput::File(path) => self.vault.ingest_file(path, now)?,
+            IngestInput::Text { name, text } => {
+                self.vault.ingest_source(name, text.as_bytes(), now)?
+            }
+            IngestInput::Url(url) => {
+                let (name, bytes) = fetch_url(url)?;
+                self.vault.ingest_source(&name, &bytes, now)?
+            }
+        };
+        self.enqueue_if_needed(&record)?;
+        Ok(record)
+    }
+
+    fn enqueue_if_needed(&self, record: &SourceRecord) -> Result<bool, PipelineError> {
+        let mut queue = self.load_queue()?;
+        if queue
+            .entries
+            .iter()
+            .any(|entry| entry.source_id == record.id)
+        {
+            return Ok(false);
+        }
+        let nodes = self.vault.read_nodes()?;
+        let already_compiled = nodes.values().any(|node| {
+            node.citations
+                .iter()
+                .any(|citation| citation.source_id == record.id)
+        });
+        if already_compiled {
+            return Ok(false);
+        }
+        queue.entries.push(QueueEntry {
+            source_id: record.id.clone(),
+            status: QueueStatus::Pending,
+            enqueued_at: now_unix(),
+            attempts: 0,
+            last_error: None,
+        });
+        self.save_queue(&queue)?;
+        Ok(true)
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. vault_compile
+    // ---------------------------------------------------------------------
+
+    pub fn vault_compile(&self) -> Result<CompileResult, PipelineError> {
+        self.vault_compile_with_cancel(CancelFlag::default())
+    }
+
+    pub fn vault_compile_with_cancel(
+        &self,
+        cancel: CancelFlag,
+    ) -> Result<CompileResult, PipelineError> {
+        let mut queue = self.load_queue()?;
+        let existing_nodes = self.vault.read_nodes()?;
+        let cited: BTreeSet<SourceId> = existing_nodes
+            .values()
+            .flat_map(|node| node.citations.iter().map(|c| c.source_id.clone()))
+            .collect();
+        let before = queue.entries.len();
+        queue.entries.retain(|entry| {
+            !cited.contains(&entry.source_id) && self.vault.source_exists(&entry.source_id)
+        });
+        if queue.entries.len() != before {
+            self.save_queue(&queue)?;
+        }
+
+        let mut extracted = BTreeMap::new();
+        for entry in &queue.entries {
+            let text = self.vault.read_source_extracted(&entry.source_id)?;
+            extracted.insert(entry.source_id.clone(), text);
+        }
+
+        let batches = build_batches(&queue.entries, &extracted);
+        let mut outcomes = Vec::new();
+        let mut compiled_sources = Vec::new();
+        let mut rate_limited = false;
+        let mut retry_after_secs = None;
+
+        for (batch_index, batch) in batches.into_iter().enumerate() {
+            let batch_set: BTreeSet<SourceId> = batch.iter().cloned().collect();
+            let records = batch
+                .iter()
+                .map(|source_id| self.vault.read_source_record(source_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let texts: Vec<String> = batch
+                .iter()
+                .map(|source_id| extracted.get(source_id).cloned().unwrap_or_default())
+                .collect();
+            let context_limit = self.vault.config().budgets.compile_context_max_nodes;
+            let context = compile_context(&self.vault, &texts, context_limit)?;
+            let request = build_compile_request(&records, &texts, &context);
+            let call = self
+                .provider
+                .complete(self.model(), request, cancel.clone());
+
+            let raw = match call {
+                Ok(raw) => raw,
+                Err(error) => {
+                    let (status, is_rate_limit, retry) = match &error {
+                        LlmError::RateLimited { retry_after_secs } => {
+                            (BatchStatus::RateLimited, true, *retry_after_secs)
+                        }
+                        _ => (BatchStatus::Failed, false, None),
+                    };
+                    mark_queue_failure(&mut queue, &batch_set, &error.to_string());
+                    self.save_queue(&queue)?;
+                    outcomes.push(BatchOutcome {
+                        batch_index,
+                        source_ids: batch.clone(),
+                        status,
+                        commit: None,
+                        summary: None,
+                        created_nodes: Vec::new(),
+                        updated_nodes: Vec::new(),
+                        superseded_nodes: Vec::new(),
+                        conflicts: Vec::new(),
+                        error: Some(error.to_string()),
+                    });
+                    if is_rate_limit {
+                        rate_limited = true;
+                        retry_after_secs = retry;
+                    }
+                    break;
+                }
+            };
+
+            let value = match extract_json(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    let message = error.to_string();
+                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    self.save_queue(&queue)?;
+                    outcomes.push(failed_outcome(
+                        batch_index,
+                        &batch,
+                        BatchStatus::Failed,
+                        message,
+                    ));
+                    break;
+                }
+            };
+            let value = normalize_llm_patch_value(value);
+            let mut patch: VaultPatch = match serde_json::from_value(value) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    let message = format!("invalid VaultPatch JSON: {error}");
+                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    self.save_queue(&queue)?;
+                    outcomes.push(failed_outcome(
+                        batch_index,
+                        &batch,
+                        BatchStatus::Failed,
+                        message,
+                    ));
+                    break;
+                }
+            };
+            let patch_sources: BTreeSet<SourceId> = patch.batch_sources.iter().cloned().collect();
+            if patch_sources != batch_set {
+                let message = "VaultPatch batch_sources do not match the compiled batch".to_owned();
+                mark_queue_failure(&mut queue, &batch_set, &message);
+                self.save_queue(&queue)?;
+                outcomes.push(failed_outcome(
+                    batch_index,
+                    &batch,
+                    BatchStatus::Failed,
+                    message,
+                ));
+                break;
+            }
+
+            // LLMs cannot reliably compute SHA-256 hashes. The anchor itself is
+            // still validated against the immutable source; the excerpt hash is
+            // recomputed deterministically here before the strict commit gate.
+            if let Err(message) = repair_llm_citation_hashes(&self.vault, &mut patch) {
+                mark_queue_failure(&mut queue, &batch_set, &message);
+                self.save_queue(&queue)?;
+                outcomes.push(failed_outcome(
+                    batch_index,
+                    &batch,
+                    BatchStatus::Failed,
+                    message,
+                ));
+                break;
+            }
+
+            let report = match gate::validate_and_apply(&self.vault, &patch) {
+                Ok(report) => report,
+                Err(error) => {
+                    let message = format!("patch rejected by commit gate: {error}");
+                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    self.save_queue(&queue)?;
+                    outcomes.push(failed_outcome(
+                        batch_index,
+                        &batch,
+                        BatchStatus::Failed,
+                        message,
+                    ));
+                    break;
+                }
+            };
+
+            index::sync(&self.vault)?;
+            let mut node_ids = report.created_nodes.clone();
+            node_ids.extend(report.updated_nodes.iter().cloned());
+            node_ids.extend(report.superseded_nodes.iter().cloned());
+            let commit_report = git::auto_commit(
+                &self.vault,
+                &CommitBatch {
+                    summary: patch.summary.clone(),
+                    source_ids: batch.clone(),
+                    node_ids,
+                    conflict_ids: report.conflicts.clone(),
+                },
+            )?;
+
+            queue
+                .entries
+                .retain(|entry| !batch_set.contains(&entry.source_id));
+            self.save_queue(&queue)?;
+            compiled_sources.extend(batch.iter().cloned());
+            outcomes.push(BatchOutcome {
+                batch_index,
+                source_ids: batch,
+                status: BatchStatus::Committed,
+                commit: commit_report.commit,
+                summary: Some(patch.summary),
+                created_nodes: report.created_nodes,
+                updated_nodes: report.updated_nodes,
+                superseded_nodes: report.superseded_nodes,
+                conflicts: report.conflicts,
+                error: None,
+            });
+        }
+
+        let remaining_pending = queue.entries.len();
+        Ok(CompileResult {
+            batches: outcomes,
+            compiled_sources,
+            remaining_pending,
+            rate_limited,
+            retry_after_secs,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. vault_search
+    // ---------------------------------------------------------------------
+
+    pub fn vault_search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, PipelineError> {
+        let mut index = SearchIndex::open(self.vault.root())?;
+        index.sync(&self.vault)?;
+        Ok(index.search(query, limit)?)
+    }
+
+    // ---------------------------------------------------------------------
+    // 5. vault_ask
+    // ---------------------------------------------------------------------
+
+    pub fn vault_ask(&self, question: &str) -> Result<AskResult, PipelineError> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(PipelineError::InvalidArgument(
+                "question is empty".to_owned(),
+            ));
+        }
+        let vault_id = self.vault.config().vault_id.clone();
+        let vault_ids = vec![vault_id.clone()];
+        let mut index = SearchIndex::open(self.vault.root())?;
+        index.sync(&self.vault)?;
+
+        let root_map_path = self.vault.maps_dir().join("MAP.md");
+        let root_map = fs::read_to_string(&root_map_path).ok();
+        let map_topics = parse_map_topics(root_map.as_deref());
+        let mut trace = RetrieveTrace {
+            root_map_read: root_map.is_some(),
+            topics: map_topics.clone(),
+            ..RetrieveTrace::default()
+        };
+
+        let (mut hits, mut search_queries) =
+            search_question(&index, question, ASK_CANDIDATE_LIMIT)?;
+        let low_info = hits.is_empty()
+            || hits.len() < LOW_INFO_HIT_COUNT
+            || hits.iter().all(|hit| hit.expanded);
+
+        let mut selected_maps = Vec::new();
+        if low_info && (!map_topics.is_empty() || !hits.is_empty()) {
+            let route_request = build_route_request(
+                question,
+                root_map.as_deref().unwrap_or(""),
+                &map_topics,
+                &hits,
+            );
+            if let Ok(raw) =
+                self.provider
+                    .complete(self.model(), route_request, CancelFlag::default())
+                && let Ok(value) = extract_json(&raw)
+                && let Ok(decision) = serde_json::from_value::<RouteDecision>(value)
+            {
+                trace.route_ai_used = true;
+                for raw_slug in decision.topic_maps.into_iter().take(ROUTE_MAP_LIMIT) {
+                    let Ok(slug) = TopicSlug::parse(raw_slug.trim()) else {
+                        continue;
+                    };
+                    let path = self.vault.maps_dir().join(format!("{slug}.md"));
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        selected_maps.push(slug.as_str().to_owned());
+                        for node_id in extract_node_ids(&content) {
+                            if let Ok(node) = self.vault.read_node(&node_id)
+                                && !matches!(
+                                    node.status,
+                                    NodeStatus::Superseded { .. } | NodeStatus::Archived
+                                )
+                                && !hits.iter().any(|hit| hit.node_id == node_id)
+                            {
+                                hits.push(SearchHit {
+                                    node_id,
+                                    title: node.title,
+                                    summary: node.summary,
+                                    score: 0.0,
+                                    expanded: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                for query in decision.queries.into_iter().take(ROUTE_QUERY_LIMIT) {
+                    let query = query.trim().to_owned();
+                    if query.is_empty() || search_queries.contains(&query) {
+                        continue;
+                    }
+                    let (extra, extra_queries) =
+                        search_question(&index, &query, ASK_CANDIDATE_LIMIT)?;
+                    for attempted in extra_queries {
+                        if !search_queries.contains(&attempted) {
+                            search_queries.push(attempted);
+                        }
+                    }
+                    hits.extend(extra);
+                }
+            }
+        }
+        trace.selected_maps = selected_maps;
+        trace.search_queries = search_queries;
+
+        let mut candidate_ids = Vec::new();
+        for hit in &hits {
+            if !candidate_ids.contains(&hit.node_id) {
+                candidate_ids.push(hit.node_id.clone());
+            }
+        }
+        trace.candidate_nodes = candidate_ids.clone();
+
+        let max_read = self.vault.config().budgets.ask_max_read_nodes;
+        let mut read_nodes_vec = Vec::new();
+        let mut read_ids = Vec::new();
+        for node_id in &candidate_ids {
+            if read_nodes_vec.len() >= max_read {
+                break;
+            }
+            let Ok(node) = self.vault.read_node(node_id) else {
+                continue;
+            };
+            if matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            ) {
+                continue;
+            }
+            read_ids.push(node_id.clone());
+            read_nodes_vec.push(node);
+        }
+        trace.read_nodes = read_ids.clone();
+
+        if read_nodes_vec.is_empty() {
+            return Ok(AskResult {
+                question: question.to_owned(),
+                answer_markdown: "저장소에서 질문에 대한 근거를 찾지 못했습니다.".to_owned(),
+                used_nodes: Vec::new(),
+                gaps: vec![question.to_owned()],
+                trace,
+                error: None,
+                vault_ids,
+                citations: Vec::new(),
+            });
+        }
+
+        let evidence = collect_source_evidence(&self.vault, &vault_id, &read_nodes_vec);
+        let answer_request = build_answer_request(question, &read_nodes_vec, &evidence);
+        let model_result =
+            self.provider
+                .complete(self.model(), answer_request, CancelFlag::default());
+        match model_result {
+            Ok(raw) => match parse_llm_answer(&raw, &read_ids) {
+                Ok(answer) => {
+                    trace.answer_ai_used = true;
+                    trace.used_nodes = answer.used_nodes.clone();
+                    let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
+                    Ok(AskResult {
+                        question: question.to_owned(),
+                        answer_markdown: answer.answer_markdown,
+                        used_nodes: answer.used_nodes,
+                        gaps: answer.gaps,
+                        trace,
+                        error: None,
+                        vault_ids,
+                        citations,
+                    })
+                }
+                Err(message) => Ok(evidence_fallback(
+                    question,
+                    &read_nodes_vec,
+                    &vault_id,
+                    &vault_ids,
+                    trace,
+                    Some(message),
+                )),
+            },
+            Err(error) => Ok(evidence_fallback(
+                question,
+                &read_nodes_vec,
+                &vault_id,
+                &vault_ids,
+                trace,
+                Some(error.to_string()),
+            )),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 6. vault_source_slice
+    // ---------------------------------------------------------------------
+
+    pub fn vault_source_slice(
+        &self,
+        source_id: &str,
+        anchor: &str,
+    ) -> Result<SourceSlice, PipelineError> {
+        let source_id = SourceId::parse(source_id.trim())
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        if !self.vault.source_exists(&source_id) {
+            return Err(PipelineError::NotFound(format!("source {source_id}")));
+        }
+        let extracted = self.vault.read_source_extracted(&source_id)?;
+        let excerpt = gate::extract_anchor(&extracted, anchor)
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let hash = gate::normalized_excerpt_hash(&excerpt);
+        let nodes = self.vault.read_nodes()?;
+        let mut matches: Option<bool> = None;
+        for node in nodes.values() {
+            for citation in &node.citations {
+                if citation.source_id == source_id && citation.anchor == anchor {
+                    let ok = citation.excerpt_hash == hash;
+                    matches = Some(matches.unwrap_or(true) && ok);
+                }
+            }
+        }
+        Ok(SourceSlice {
+            source_id,
+            anchor: anchor.to_owned(),
+            excerpt,
+            excerpt_hash: hash.as_str().to_owned(),
+            matches_citations: matches,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // 7. vault_conflicts + resolve_conflict
+    // ---------------------------------------------------------------------
+
+    pub fn vault_conflicts(&self) -> Result<ConflictsReport, PipelineError> {
+        let conflicts = self.vault.read_conflicts()?;
+        let nodes = self.vault.read_nodes()?;
+        let mut open = Vec::new();
+        let mut resolved = Vec::new();
+        for (id, conflict) in conflicts {
+            let resolution = read_conflict_resolution(&self.vault, &id)?;
+            let is_open = conflict_is_open(&nodes, &conflict);
+            let state = if resolution.is_some() || !is_open {
+                ConflictState::Resolved
+            } else {
+                ConflictState::Open
+            };
+            let view = ConflictView {
+                conflict,
+                state,
+                resolution,
+            };
+            if state == ConflictState::Open {
+                open.push(view);
+            } else {
+                resolved.push(view);
+            }
+        }
+        Ok(ConflictsReport {
+            total: open.len() + resolved.len(),
+            open,
+            resolved,
+        })
+    }
+
+    pub fn resolve_conflict(
+        &self,
+        conflict_id: &str,
+        choice: ConflictResolutionChoice,
+    ) -> Result<ResolveConflictResult, PipelineError> {
+        self.resolve_conflict_with_condition(conflict_id, choice, None)
+    }
+
+    pub fn resolve_conflict_with_condition(
+        &self,
+        conflict_id: &str,
+        choice: ConflictResolutionChoice,
+        condition: Option<String>,
+    ) -> Result<ResolveConflictResult, PipelineError> {
+        let id = ConflictId::parse(conflict_id.trim())
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let conflict = self.vault.read_conflict(&id)?;
+        let nodes = self.vault.read_nodes()?;
+        if !conflict_is_open(&nodes, &conflict) {
+            return Err(PipelineError::InvalidArgument(format!(
+                "conflict {id} is already resolved"
+            )));
+        }
+        let claim_a = nodes.get(&conflict.claim_a).cloned().ok_or_else(|| {
+            PipelineError::NotFound(format!("conflict claim node {}", conflict.claim_a))
+        })?;
+        let claim_b = nodes.get(&conflict.claim_b).cloned().ok_or_else(|| {
+            PipelineError::NotFound(format!("conflict claim node {}", conflict.claim_b))
+        })?;
+
+        let (winner, loser) = match choice {
+            ConflictResolutionChoice::AdoptA => {
+                (Some(claim_a.id.clone()), Some(claim_b.id.clone()))
+            }
+            ConflictResolutionChoice::AdoptB => {
+                (Some(claim_b.id.clone()), Some(claim_a.id.clone()))
+            }
+            ConflictResolutionChoice::Coexist => (None, None),
+        };
+
+        let mut ops = Vec::new();
+        for node in [&claim_a, &claim_b] {
+            let mut next = node.clone();
+            next.updated_at = now_unix();
+            if Some(&node.id) == loser.as_ref() {
+                next.status = NodeStatus::Superseded {
+                    by: winner.clone().expect("adopt resolution has a winner"),
+                };
+            } else {
+                next.status = NodeStatus::Active;
+            }
+            let reason = match choice {
+                ConflictResolutionChoice::AdoptA => {
+                    format!("resolve conflict {id}: adopt A ({})", conflict.claim_a)
+                }
+                ConflictResolutionChoice::AdoptB => {
+                    format!("resolve conflict {id}: adopt B ({})", conflict.claim_b)
+                }
+                ConflictResolutionChoice::Coexist => {
+                    format!("resolve conflict {id}: conditional coexist")
+                }
+            };
+            ops.push(PatchOp::UpdateNode {
+                id: node.id.clone(),
+                next,
+                reason,
+            });
+        }
+
+        let summary = match choice {
+            ConflictResolutionChoice::AdoptA => format!("conflict {id}: adopt A"),
+            ConflictResolutionChoice::AdoptB => format!("conflict {id}: adopt B"),
+            ConflictResolutionChoice::Coexist => format!("conflict {id}: conditional coexist"),
+        };
+        let patch = VaultPatch {
+            batch_sources: Vec::new(),
+            summary,
+            ops,
+        };
+        gate::validate_and_apply(&self.vault, &patch)?;
+        let resolution = ConflictResolutionRecord {
+            choice,
+            resolved_at: now_unix(),
+            condition,
+            winner: winner.clone(),
+            loser: loser.clone(),
+        };
+        write_conflict_resolution(&self.vault, &conflict, &resolution)?;
+        index::sync(&self.vault)?;
+        let commit_report = git::auto_commit(
+            &self.vault,
+            &CommitBatch {
+                summary: format!(
+                    "resolve conflict {id} ({})",
+                    resolution_choice_label(choice)
+                ),
+                source_ids: Vec::new(),
+                node_ids: vec![conflict.claim_a.clone(), conflict.claim_b.clone()],
+                conflict_ids: vec![id.clone()],
+            },
+        )?;
+
+        let resolved_nodes = vec![conflict.claim_a.clone(), conflict.claim_b.clone()];
+        let view = ConflictView {
+            conflict,
+            state: ConflictState::Resolved,
+            resolution: Some(resolution),
+        };
+        Ok(ResolveConflictResult {
+            conflict: view,
+            nodes: resolved_nodes,
+            commit: commit_report.commit,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // 8. vault_sync
+    // ---------------------------------------------------------------------
+
+    pub fn vault_sync(&self) -> Result<git::SyncReport, PipelineError> {
+        Ok(git::sync(&self.vault)?)
+    }
+
+    // ---------------------------------------------------------------------
+    // lint / status
+    // ---------------------------------------------------------------------
+
+    pub fn vault_status(&self) -> Result<StatusReport, PipelineError> {
+        let config = self.vault.config();
+        let nodes = self.vault.read_nodes()?;
+        let mut active_nodes = 0;
+        let mut superseded_nodes = 0;
+        let mut conflicting_nodes = 0;
+        let mut archived_nodes = 0;
+        let today = today_ymd();
+        let mut stale_nodes = Vec::new();
+        for node in nodes.values() {
+            match node.status {
+                NodeStatus::Active => active_nodes += 1,
+                NodeStatus::Superseded { .. } => superseded_nodes += 1,
+                NodeStatus::Conflicting { .. } => conflicting_nodes += 1,
+                NodeStatus::Archived => archived_nodes += 1,
+            }
+            if matches!(
+                node.status,
+                NodeStatus::Active | NodeStatus::Conflicting { .. }
+            ) && let Some(valid_until) = &node.valid_until
+                && valid_until.as_str() < today.as_str()
+            {
+                stale_nodes.push(StaleNode {
+                    node_id: node.id.clone(),
+                    title: node.title.clone(),
+                    valid_until: valid_until.clone(),
+                });
+            }
+        }
+        stale_nodes.sort_by(|left, right| {
+            left.valid_until
+                .cmp(&right.valid_until)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+        let conflicts = self.vault_conflicts()?;
+        let queue = self.load_queue()?;
+        let git = git_status(self.vault.root());
+        Ok(StatusReport {
+            vault: self.vault.root().display().to_string(),
+            vault_id: config.vault_id.clone(),
+            name: config.name.clone(),
+            schema_version: config.schema_version,
+            node_count: nodes.len(),
+            active_nodes,
+            superseded_nodes,
+            conflicting_nodes,
+            archived_nodes,
+            open_conflicts: conflicts.open.len(),
+            resolved_conflicts: conflicts.resolved.len(),
+            pending_queue: queue.entries.len(),
+            stale_nodes,
+            git,
+            llm_adapter: self.provider.id().to_owned(),
+            llm_model: config.llm.model.clone(),
+        })
+    }
+
+    pub fn vault_lint(&self) -> Result<LintReport, PipelineError> {
+        let status = self.vault_status()?;
+        let nodes = self.vault.read_nodes()?;
+        let mut issues = Vec::new();
+        for stale in &status.stale_nodes {
+            issues.push(format!(
+                "node {} expired on {}: {}",
+                stale.node_id, stale.valid_until, stale.title
+            ));
+        }
+        if status.pending_queue > 0 {
+            issues.push(format!(
+                "{} source(s) are pending compile",
+                status.pending_queue
+            ));
+        }
+        if status.open_conflicts > 0 {
+            issues.push(format!("{} open conflict(s)", status.open_conflicts));
+        }
+        if status.git.is_repo && status.git.dirty {
+            issues.push("git worktree has uncommitted changes".to_owned());
+        }
+        for node in nodes.values() {
+            if node.citations.is_empty() && !matches!(node.status, NodeStatus::Superseded { .. }) {
+                issues.push(format!("node {} has no citations", node.id));
+            }
+            for citation in &node.citations {
+                if !self.vault.source_exists(&citation.source_id) {
+                    issues.push(format!(
+                        "node {} cites missing source {}",
+                        node.id, citation.source_id
+                    ));
+                }
+            }
+        }
+        let has_visible_nodes = nodes.values().any(|node| {
+            matches!(
+                node.status,
+                NodeStatus::Active | NodeStatus::Conflicting { .. }
+            )
+        });
+        if (has_visible_nodes || self.vault.maps_dir().join("MAP.md").is_file())
+            && let Err(error) = map_gen::validate_maps(&self.vault)
+        {
+            issues.push(format!("maps are stale or invalid: {error}"));
+        }
+        let ok = issues.is_empty();
+        Ok(LintReport { status, issues, ok })
+    }
+}
+
+// -------------------------------------------------------------------------
+// queue and compile helpers
+// -------------------------------------------------------------------------
+
+fn mark_queue_failure(queue: &mut QueueFile, batch: &BTreeSet<SourceId>, message: &str) {
+    for entry in &mut queue.entries {
+        if batch.contains(&entry.source_id) {
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.last_error = Some(message.to_owned());
+        }
+    }
+}
+
+fn failed_outcome(
+    batch_index: usize,
+    batch: &[SourceId],
+    status: BatchStatus,
+    message: String,
+) -> BatchOutcome {
+    BatchOutcome {
+        batch_index,
+        source_ids: batch.to_vec(),
+        status,
+        commit: None,
+        summary: None,
+        created_nodes: Vec::new(),
+        updated_nodes: Vec::new(),
+        superseded_nodes: Vec::new(),
+        conflicts: Vec::new(),
+        error: Some(message),
+    }
+}
+
+fn build_batches(
+    entries: &[QueueEntry],
+    extracted: &BTreeMap<SourceId, String>,
+) -> Vec<Vec<SourceId>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<SourceId> = Vec::new();
+    let mut current_chars = 0_usize;
+    for entry in entries {
+        let chars = extracted
+            .get(&entry.source_id)
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
+        if !current.is_empty()
+            && (current.len() >= MAX_BATCH_SOURCES
+                || current_chars.saturating_add(chars) > MAX_BATCH_CHARS)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        current.push(entry.source_id.clone());
+        current_chars = current_chars.saturating_add(chars);
+        if current.len() >= MAX_BATCH_SOURCES {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn compile_context(
+    vault: &Vault,
+    source_texts: &[String],
+    max_nodes: usize,
+) -> Result<Vec<crate::domain::KnowledgeNode>, PipelineError> {
+    if max_nodes == 0 {
+        return Ok(Vec::new());
+    }
+    let nodes = vault.read_nodes()?;
+    let mut tokens = BTreeSet::new();
+    for text in source_texts {
+        for token in text.split(|ch: char| !ch.is_alphanumeric()) {
+            let lowered = token.to_lowercase();
+            if lowered.chars().count() >= 2 {
+                tokens.insert(lowered);
+            }
+        }
+    }
+    let mut scored: Vec<(usize, u64, NodeId, crate::domain::KnowledgeNode)> = Vec::new();
+    for node in nodes.values() {
+        if !matches!(
+            node.status,
+            NodeStatus::Active | NodeStatus::Conflicting { .. }
+        ) {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {}",
+            node.title,
+            node.summary,
+            node.entities.join(" "),
+            node.topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let score = tokens
+            .iter()
+            .filter(|token| haystack.to_lowercase().contains(token.as_str()))
+            .count();
+        scored.push((score, node.updated_at, node.id.clone(), node.clone()));
+    }
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    Ok(scored
+        .into_iter()
+        .take(max_nodes)
+        .map(|(_, _, _, node)| node)
+        .collect())
+}
+
+fn normalize_llm_patch_value(mut value: Value) -> Value {
+    let Some(ops) = value.get_mut("ops").and_then(Value::as_array_mut) else {
+        return value;
+    };
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    for op in ops.iter_mut() {
+        let Some(op_object) = op.as_object_mut() else {
+            continue;
+        };
+        let op_name = op_object
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let node = match op_name.as_str() {
+            "create_node" => op_object.get_mut("data"),
+            "update_node" => op_object
+                .get_mut("data")
+                .and_then(|data| data.get_mut("next")),
+            "supersede_node" => op_object
+                .get_mut("data")
+                .and_then(|data| data.get_mut("new_node")),
+            _ => None,
+        };
+        if let Some(node) = node.and_then(Value::as_object_mut) {
+            normalize_llm_node_value(node, &mut remap);
+        }
+    }
+    for op in ops.iter_mut() {
+        replace_llm_node_refs(op, &remap);
+    }
+    value
+}
+
+fn normalize_llm_node_value(
+    node: &mut serde_json::Map<String, Value>,
+    remap: &mut BTreeMap<String, String>,
+) {
+    let old_id = node.get("id").and_then(Value::as_str).map(str::to_owned);
+    let valid_id = old_id.as_deref().and_then(|raw| NodeId::parse(raw).ok());
+    if valid_id.is_none() {
+        let new_id = NodeId::new().as_str().to_owned();
+        if let Some(old_id) = old_id {
+            remap.insert(old_id, new_id.clone());
+        }
+        node.insert("id".to_owned(), Value::String(new_id));
+    }
+    if let Some(Value::String(state)) = node.get("status") {
+        let state = state.trim().to_ascii_lowercase();
+        node.insert("status".to_owned(), serde_json::json!({"state": state}));
+    }
+    if let Some(Value::String(kind)) = node.get("kind") {
+        let kind = kind.trim().to_ascii_lowercase();
+        node.insert("kind".to_owned(), Value::String(kind));
+    }
+    if let Some(Value::String(confidence)) = node.get("confidence") {
+        let confidence = confidence.trim().to_ascii_lowercase();
+        node.insert("confidence".to_owned(), Value::String(confidence));
+    }
+    if node.get("updated_at").is_none_or(Value::is_null) {
+        node.insert("updated_at".to_owned(), serde_json::json!(now_unix()));
+    }
+    if let Some(Value::Array(links)) = node.get_mut("links") {
+        for link in links {
+            if let Some(object) = link.as_object_mut()
+                && let Some(Value::String(rel)) = object.get("rel")
+            {
+                let normalized = match rel.trim().to_ascii_lowercase().as_str() {
+                    "relates_to" | "related" | "relates" | "relation" => "relates_to",
+                    "depends_on" | "depends" | "dependency" => "depends_on",
+                    "contradicts" | "contradict" | "conflicts" => "contradicts",
+                    "supports" | "support" => "supports",
+                    _ => rel.trim(),
+                };
+                object.insert("rel".to_owned(), Value::String(normalized.to_owned()));
+            }
+        }
+    }
+}
+
+fn replace_llm_node_refs(value: &mut Value, remap: &BTreeMap<String, String>) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "id" | "target" | "old_id" | "claim_a" | "claim_b"
+                ) && let Some(raw) = child.as_str()
+                    && let Some(replacement) = remap.get(raw)
+                {
+                    *child = Value::String(replacement.clone());
+                    continue;
+                }
+                replace_llm_node_refs(child, remap);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_llm_node_refs(item, remap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn nearest_nonempty_line_anchor(extracted: &str, anchor: &str) -> Option<String> {
+    let trimmed = anchor.trim();
+    if trimmed.contains('-') {
+        return None;
+    }
+    let line_number = trimmed
+        .strip_prefix('L')
+        .and_then(|value| value.parse::<usize>().ok())?;
+    let lines: Vec<&str> = extracted.lines().collect();
+    if line_number == 0 || line_number > lines.len() {
+        return None;
+    }
+    let index = line_number - 1;
+    for (next, line) in lines.iter().enumerate().skip(index + 1) {
+        if !line.trim().is_empty() {
+            return Some(format!("L{}", next + 1));
+        }
+    }
+    lines[..index]
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map(|previous| format!("L{}", previous + 1))
+}
+
+fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(), String> {
+    let mut source_cache: BTreeMap<SourceId, String> = BTreeMap::new();
+    for op in &mut patch.ops {
+        let node = match op {
+            PatchOp::CreateNode(node) => Some(node),
+            PatchOp::UpdateNode { next, .. } => Some(next),
+            PatchOp::SupersedeNode { new_node, .. } => Some(new_node),
+            PatchOp::CreateConflict { .. } => None,
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        for citation in &mut node.citations {
+            if !vault.source_exists(&citation.source_id) {
+                return Err(format!(
+                    "citation source does not exist: {}",
+                    citation.source_id
+                ));
+            }
+            if !source_cache.contains_key(&citation.source_id) {
+                let extracted = vault
+                    .read_source_extracted(&citation.source_id)
+                    .map_err(|error| error.to_string())?;
+                source_cache.insert(citation.source_id.clone(), extracted);
+            }
+            let extracted = source_cache
+                .get(&citation.source_id)
+                .expect("source cache inserted above");
+            let mut excerpt = gate::extract_anchor(extracted, &citation.anchor)
+                .map_err(|error| error.to_string())?;
+            if gate::normalize_excerpt(&excerpt).is_empty()
+                && let Some(anchor) = nearest_nonempty_line_anchor(extracted, &citation.anchor)
+            {
+                citation.anchor = anchor;
+                excerpt = gate::extract_anchor(extracted, &citation.anchor)
+                    .map_err(|error| error.to_string())?;
+            }
+            if gate::normalize_excerpt(&excerpt).is_empty() {
+                return Err(format!(
+                    "citation anchor resolves to empty text: {} {}",
+                    citation.source_id, citation.anchor
+                ));
+            }
+            citation.excerpt_hash = gate::normalized_excerpt_hash(&excerpt);
+        }
+    }
+    Ok(())
+}
+
+fn build_compile_request(
+    records: &[SourceRecord],
+    texts: &[String],
+    context: &[crate::domain::KnowledgeNode],
+) -> LlmRequest {
+    let mut user = String::new();
+    user.push_str("Compile the following new sources into an atomic VaultPatch.\n");
+    user.push_str("Return only one JSON object matching VaultPatch.\n\n");
+    user.push_str("Batch sources (must match batch_sources exactly):\n");
+    for record in records {
+        user.push_str(&format!("- {}\n", record.id));
+    }
+    user.push_str("\nExisting related node summaries (use ids when updating, superseding, linking, or creating conflicts):\n");
+    if context.is_empty() {
+        user.push_str("- (none)\n");
+    } else {
+        for node in context {
+            user.push_str(&format!(
+                "- `{}` {:?} confidence={:?} topics=[{}] title={} summary={}\n",
+                node.id,
+                node.kind,
+                node.confidence,
+                node.topics
+                    .iter()
+                    .map(|topic| topic.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                node.title,
+                node.summary
+            ));
+        }
+    }
+    user.push_str("\nSources with line anchors (cite as L<start>-L<end> or section headings):\n");
+    for (record, text) in records.iter().zip(texts.iter()) {
+        let lines = text.lines().count().max(1);
+        user.push_str(&format!(
+            "\n<source id=\"{}\" name=\"{}\" extension=\"{}\" lines=\"{}\">\n",
+            record.id, record.original_name, record.extension, lines
+        ));
+        user.push_str(text);
+        if !text.ends_with('\n') {
+            user.push('\n');
+        }
+        user.push_str("</source>\n");
+    }
+    let system = r#"You are the Cairn compiler. You never edit files directly.
+Return only one JSON object representing VaultPatch:
+{"batch_sources":[source ids],"summary":"one line","ops":[...]}
+Patch ops are tagged JSON objects:
+{"op":"create_node","data":{...}}
+{"op":"update_node","data":{"id":"ULID","next":{...},"reason":"..."}}
+{"op":"supersede_node","data":{"old_id":"ULID","new_node":{...},"reason":"..."}}
+{"op":"create_conflict","data":{"topic":"slug","claim_a":"ULID","claim_b":"ULID","reason":"..."}}
+A KnowledgeNode object must use this exact JSON shape:
+{"id":"<26-char ULID>","kind":"decision","title":"...","summary":"...","status":{"state":"active"},"confidence":"high","valid_until":null,"topics":["inventory-policy"],"entities":["..."],"citations":[{"source_id":"<64-hex source id>","anchor":"L1-L3","excerpt_hash":"<64-hex SHA-256>"}],"links":[],"body":"...","updated_at":1766707200}
+Required fields: id (new 26-char ULID), kind (fact|concept|decision|procedure|entity), title, summary,
+status (ALWAYS an object like {"state":"active"}, never a plain string), confidence (high|medium|low),
+valid_until (YYYY-MM-DD or null), topics (non-empty lowercase slug array), entities (string array),
+citations (at least one object with source_id, anchor, excerpt_hash), links (array of {rel,target}),
+body (markdown), updated_at (unix seconds integer).
+`links.rel` must be exactly one of: supports, contradicts, relates_to, depends_on. Never use "related".
+`links.target` must be an existing node ULID or a node created earlier in the same patch; use [] when
+no link applies. Citations must reference the provided batch source ids; copy an exact line range
+(L1, L2-L5, etc.) from the source and compute excerpt_hash over that exact normalized excerpt with
+SHA-256 lowercase hex. Anchors use 1-based line numbers. Never cite a blank line: for a source with a
+heading on L1, a blank L2, and body text on L3, cite L3 or L1-L3, never L2. The anchor must cover the
+non-empty lines that support the claim. Never invent citations or ids."#;
+    LlmRequest {
+        system_prompt: system.to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["batch_sources", "summary", "ops"]
+        })),
+        timeout: LLM_TIMEOUT,
+    }
+}
+
+// -------------------------------------------------------------------------
+// ask helpers
+// -------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RouteDecision {
+    #[serde(default, alias = "maps")]
+    topic_maps: Vec<String>,
+    #[serde(default, alias = "additional_queries")]
+    queries: Vec<String>,
+}
+
+struct LlmAnswer {
+    answer_markdown: String,
+    used_nodes: Vec<NodeId>,
+    gaps: Vec<String>,
+}
+
+fn parse_llm_answer(raw: &str, read_ids: &[NodeId]) -> Result<LlmAnswer, String> {
+    let value = extract_json(raw).map_err(|error| error.to_string())?;
+    let Some(object) = value.as_object() else {
+        return Err("invalid answer JSON: expected object".to_owned());
+    };
+    let answer_markdown = match object.get("answer_markdown") {
+        Some(Value::String(text)) => text.trim().to_owned(),
+        Some(Value::Object(map)) => map
+            .get("markdown")
+            .or_else(|| map.get("text"))
+            .or_else(|| map.get("content"))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    if answer_markdown.is_empty() {
+        return Err("invalid answer JSON: answer_markdown must be a non-empty string".to_owned());
+    }
+    let mut raw_used = Vec::new();
+    match object.get("used_nodes") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    raw_used.extend(text.split(',').map(str::trim).filter(|s| !s.is_empty()));
+                } else if let Some(text) = item
+                    .get("id")
+                    .or_else(|| item.get("node_id"))
+                    .or_else(|| item.get("nodeId"))
+                    .and_then(Value::as_str)
+                {
+                    raw_used.push(text.trim());
+                }
+            }
+        }
+        Some(Value::String(text)) => {
+            raw_used.extend(text.split(',').map(str::trim).filter(|s| !s.is_empty()));
+        }
+        _ => {}
+    }
+    let mut used_nodes = Vec::new();
+    for raw_id in raw_used {
+        let Some(id) = raw_id.rsplit('/').next() else {
+            continue;
+        };
+        let Ok(node_id) = NodeId::parse(id.trim()) else {
+            continue;
+        };
+        if read_ids.contains(&node_id) && !used_nodes.contains(&node_id) {
+            used_nodes.push(node_id);
+        }
+    }
+    let mut gaps = Vec::new();
+    match object.get("gaps") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                let text = match item {
+                    Value::String(text) => text.clone(),
+                    Value::Object(map) => map
+                        .get("text")
+                        .or_else(|| map.get("gap"))
+                        .or_else(|| map.get("description"))
+                        .or_else(|| map.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| item.to_string()),
+                    _ => item.to_string(),
+                };
+                let text = text.trim().to_owned();
+                if !text.is_empty() {
+                    gaps.push(text);
+                }
+            }
+        }
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            gaps.push(text.trim().to_owned());
+        }
+        _ => {}
+    }
+    Ok(LlmAnswer {
+        answer_markdown,
+        used_nodes,
+        gaps,
+    })
+}
+
+fn build_route_request(
+    question: &str,
+    root_map: &str,
+    map_topics: &[String],
+    hits: &[SearchHit],
+) -> LlmRequest {
+    let mut user = String::new();
+    user.push_str(
+        "Choose the smallest set of topic maps and extra FTS queries to answer the question.\n",
+    );
+    user.push_str("Return only JSON: {\"topic_maps\":[\"slug\"],\"queries\":[\"query\"]}\n\n");
+    user.push_str(&format!("Question: {question}\n\n"));
+    user.push_str(&format!("Root MAP.md:\n{root_map}\n"));
+    user.push_str(&format!("Known topics: {}\n\n", map_topics.join(", ")));
+    user.push_str("Top candidate summaries:\n");
+    if hits.is_empty() {
+        user.push_str("- (none)\n");
+    } else {
+        for hit in hits {
+            user.push_str(&format!(
+                "- `{}` {}: {}\n",
+                hit.node_id, hit.title, hit.summary
+            ));
+        }
+    }
+    LlmRequest {
+        system_prompt:
+            "You route vectorless retrieval over a local knowledge map. Never invent node ids."
+                .to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "topic_maps": {"type": "array", "items": {"type": "string"}},
+                "queries": {"type": "array", "items": {"type": "string"}}
+            }
+        })),
+        timeout: LLM_TIMEOUT,
+    }
+}
+
+struct SourceEvidence {
+    vault_id: String,
+    source_id: SourceId,
+    anchor: String,
+    excerpt: String,
+}
+
+fn collect_source_evidence(
+    vault: &Vault,
+    vault_id: &str,
+    nodes: &[crate::domain::KnowledgeNode],
+) -> Vec<SourceEvidence> {
+    let mut seen = BTreeSet::new();
+    let mut evidence = Vec::new();
+    for node in nodes {
+        for citation in &node.citations {
+            let key = (citation.source_id.clone(), citation.anchor.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let Ok(extracted) = vault.read_source_extracted(&citation.source_id) else {
+                continue;
+            };
+            let Ok(excerpt) = gate::extract_anchor(&extracted, &citation.anchor) else {
+                continue;
+            };
+            evidence.push(SourceEvidence {
+                vault_id: vault_id.to_owned(),
+                source_id: citation.source_id.clone(),
+                anchor: citation.anchor.clone(),
+                excerpt,
+            });
+        }
+    }
+    evidence
+}
+
+fn build_answer_request(
+    question: &str,
+    nodes: &[crate::domain::KnowledgeNode],
+    evidence: &[SourceEvidence],
+) -> LlmRequest {
+    let mut user = String::new();
+    user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
+    user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
+    user.push_str("answer_markdown must be a string; used_nodes must be an array of node id strings (for example [\"01ABC...\"], never objects); gaps must be an array of plain strings; trace is a JSON object.\n");
+    user.push_str(
+        "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
+    );
+    user.push_str("Put items you cannot verify from the provided evidence in gaps.\n\n");
+    user.push_str(&format!("Question: {question}\n\n"));
+    user.push_str("Nodes:\n");
+    for (index, node) in nodes.iter().enumerate() {
+        user.push_str(&format!(
+            "<node id=\"{}\" index=\"{}\" kind=\"{:?}\" title=\"{}\">\n",
+            node.id,
+            index + 1,
+            node.kind,
+            node.title.replace('"', "'")
+        ));
+        user.push_str(&format!("Summary: {}\n", node.summary));
+        user.push_str(&format!(
+            "Topics: {}\n",
+            node.topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        user.push_str(&format!("Body:\n{}\n", node.body));
+        user.push_str("</node>\n\n");
+    }
+    if !evidence.is_empty() {
+        user.push_str("Source excerpts:\n");
+        for item in evidence {
+            user.push_str(&format!(
+                "- source={} anchor={}\n{}\n\n",
+                item.source_id, item.anchor, item.excerpt
+            ));
+        }
+    }
+    LlmRequest {
+        system_prompt: "You answer strictly from retrieved vault evidence and cite node badges. Never hallucinate.".to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["answer_markdown", "used_nodes", "gaps", "trace"],
+            "properties": {
+                "answer_markdown": {"type": "string"},
+                "used_nodes": {"type": "array", "items": {"type": "string"}},
+                "gaps": {"type": "array", "items": {"type": "string"}},
+                "trace": {"type": "object"}
+            }
+        })),
+        timeout: LLM_TIMEOUT,
+    }
+}
+
+fn evidence_fallback(
+    question: &str,
+    nodes: &[crate::domain::KnowledgeNode],
+    vault_id: &str,
+    vault_ids: &[String],
+    mut trace: RetrieveTrace,
+    error: Option<String>,
+) -> AskResult {
+    let mut lines = Vec::new();
+    let mut used_nodes = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        lines.push(format!(
+            "- [{}:{}] {} - {}",
+            index + 1,
+            node.id,
+            node.title,
+            node.summary
+        ));
+        used_nodes.push(node.id.clone());
+    }
+    trace.used_nodes = used_nodes.clone();
+    let citations = citations_for(vault_id, nodes, &used_nodes);
+    AskResult {
+        question: question.to_owned(),
+        answer_markdown: lines.join("\n"),
+        used_nodes,
+        gaps: vec![
+            "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
+        ],
+        trace,
+        error,
+        vault_ids: vault_ids.to_vec(),
+        citations,
+    }
+}
+
+fn citations_for(vault_id: &str, nodes: &[KnowledgeNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
+    let mut citations = Vec::new();
+    for node_id in used_ids {
+        let Some(node) = nodes.iter().find(|node| &node.id == node_id) else {
+            continue;
+        };
+        let mut source_ids = Vec::new();
+        for citation in &node.citations {
+            if !source_ids.contains(&citation.source_id) {
+                source_ids.push(citation.source_id.clone());
+            }
+        }
+        citations.push(AskCitation {
+            vault_id: vault_id.to_owned(),
+            node_id: node.id.clone(),
+            title: node.title.clone(),
+            source_ids,
+        });
+    }
+    citations
+}
+
+const QUESTION_STOPWORDS: &[&str] = &[
+    "what",
+    "who",
+    "when",
+    "where",
+    "why",
+    "how",
+    "which",
+    "is",
+    "are",
+    "was",
+    "were",
+    "the",
+    "a",
+    "an",
+    "of",
+    "to",
+    "in",
+    "on",
+    "for",
+    "and",
+    "or",
+    "about",
+    "does",
+    "do",
+    "did",
+    "can",
+    "could",
+    "should",
+    "would",
+    "please",
+    "tell",
+    "me",
+    "whats",
+    "무엇",
+    "무엇인가",
+    "무엇인가요",
+    "어떻게",
+    "왜",
+    "언제",
+    "어디",
+    "누가",
+    "인가",
+    "인가요",
+    "알려줘",
+    "알려",
+    "설명",
+    "대해",
+];
+
+fn search_question(
+    index: &SearchIndex,
+    question: &str,
+    limit: usize,
+) -> Result<(Vec<SearchHit>, Vec<String>), PipelineError> {
+    let mut queries = vec![question.to_owned()];
+    let mut hits = index.search(question, limit)?;
+    if hits.is_empty() {
+        let mut merged: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+        for token in question.split(|ch: char| !ch.is_alphanumeric()) {
+            let lowered = token.to_lowercase();
+            if lowered.chars().count() < 2 || QUESTION_STOPWORDS.contains(&lowered.as_str()) {
+                continue;
+            }
+            let found = index.search(&lowered, limit)?;
+            if found.is_empty() {
+                continue;
+            }
+            queries.push(lowered);
+            for hit in found {
+                match merged.get(&hit.node_id) {
+                    Some(existing) if existing.score >= hit.score => {}
+                    _ => {
+                        merged.insert(hit.node_id.clone(), hit);
+                    }
+                }
+            }
+        }
+        hits = merged.into_values().collect();
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+        hits.truncate(limit);
+    }
+    Ok((hits, queries))
+}
+
+fn parse_map_topics(root_map: Option<&str>) -> Vec<String> {
+    let Some(root) = root_map else {
+        return Vec::new();
+    };
+    let mut topics = BTreeSet::new();
+    for line in root.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let slug = rest.trim();
+            if TopicSlug::parse(slug).is_ok() {
+                topics.insert(slug.to_owned());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("- [")
+            && let Some((slug, _)) = rest.split_once("](")
+            && slug.ends_with(".md")
+            && let Some(slug) = slug.strip_suffix(".md")
+            && TopicSlug::parse(slug).is_ok()
+        {
+            topics.insert(slug.to_owned());
+        }
+    }
+    topics.into_iter().collect()
+}
+
+fn extract_node_ids(text: &str) -> Vec<NodeId> {
+    let mut ids = Vec::new();
+    for token in text.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if token.len() == 26
+            && let Ok(id) = NodeId::parse(token)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn extract_root_topic_section(root: &str, slug: &str) -> Option<String> {
+    let heading = format!("## {slug}");
+    let start = root.lines().position(|line| line.trim() == heading)?;
+    let mut lines = root.lines().skip(start);
+    let mut section = Vec::new();
+    if let Some(first) = lines.next() {
+        section.push(first);
+    }
+    for line in lines {
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
+        section.push(line);
+    }
+    let section = section.join("\n");
+    (!section.trim().is_empty()).then_some(section)
+}
+
+// -------------------------------------------------------------------------
+// conflict helpers
+// -------------------------------------------------------------------------
+
+fn conflict_is_open(
+    nodes: &BTreeMap<NodeId, crate::domain::KnowledgeNode>,
+    conflict: &ConflictRecord,
+) -> bool {
+    [&conflict.claim_a, &conflict.claim_b]
+        .into_iter()
+        .any(|claim| {
+            nodes.get(claim).is_some_and(|node| {
+                matches!(
+                    &node.status,
+                    NodeStatus::Conflicting { conflict_id } if conflict_id == &conflict.id
+                )
+            })
+        })
+}
+
+#[derive(Deserialize)]
+struct ConflictExtras {
+    #[serde(default)]
+    resolution: Option<ConflictResolutionRecord>,
+}
+
+fn read_conflict_resolution(
+    vault: &Vault,
+    id: &ConflictId,
+) -> Result<Option<ConflictResolutionRecord>, PipelineError> {
+    let path = vault.conflict_path(id);
+    let text = fs::read_to_string(&path).map_err(|error| VaultError::Io {
+        path: path.clone(),
+        source: error,
+    })?;
+    let extras: ConflictExtras =
+        serde_json::from_str(&text).map_err(|error| VaultError::Parse {
+            path: path.clone(),
+            format: "JSON",
+            message: error.to_string(),
+        })?;
+    Ok(extras.resolution)
+}
+
+fn write_conflict_resolution(
+    vault: &Vault,
+    conflict: &ConflictRecord,
+    resolution: &ConflictResolutionRecord,
+) -> Result<(), PipelineError> {
+    let path = vault.conflict_path(&conflict.id);
+    let existing = fs::read_to_string(&path).map_err(|error| VaultError::Io {
+        path: path.clone(),
+        source: error,
+    })?;
+    let mut value: Value = serde_json::from_str(&existing)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        PipelineError::InvalidArgument(format!(
+            "conflict file {} does not contain a JSON object",
+            path.display()
+        ))
+    })?;
+    object.insert(
+        "resolution".to_owned(),
+        serde_json::to_value(resolution).map_err(PipelineError::Json)?,
+    );
+    let mut serialized = serde_json::to_string_pretty(&value)?;
+    serialized.push('\n');
+    atomic_write(&path, serialized.as_bytes())?;
+    Ok(())
+}
+
+fn resolution_choice_label(choice: ConflictResolutionChoice) -> &'static str {
+    match choice {
+        ConflictResolutionChoice::AdoptA => "adopt-a",
+        ConflictResolutionChoice::AdoptB => "adopt-b",
+        ConflictResolutionChoice::Coexist => "coexist",
+    }
+}
+
+// -------------------------------------------------------------------------
+// git status and URL fetch
+// -------------------------------------------------------------------------
+
+fn git_status(root: &Path) -> GitStatus {
+    if !git::is_repo(root) {
+        return GitStatus {
+            is_repo: false,
+            branch: None,
+            head: None,
+            dirty: false,
+            status: String::new(),
+        };
+    }
+    let status = git::porcelain_status(root).unwrap_or_default();
+    let dirty = !status.is_empty();
+    let head = git::head_commit(root).ok();
+    let branch = Command::new("git")
+        .current_dir(root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|branch| !branch.is_empty());
+    GitStatus {
+        is_repo: true,
+        branch,
+        head,
+        dirty,
+        status,
+    }
+}
+
+/// Read-only multi-vault question answering across an explicit list of vault
+/// services. Retrieval runs in parallel per vault and merged citations keep
+/// each node's source vault id. Nothing is written to any queried vault.
+pub fn vault_ask_multi(
+    question: &str,
+    targets: &[(String, &VaultService)],
+) -> Result<AskResult, PipelineError> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "question is empty".to_owned(),
+        ));
+    }
+    if targets.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "at least one vault id is required".to_owned(),
+        ));
+    }
+
+    let retrieved = thread::scope(|scope| -> Result<Vec<TargetRetrieval>, PipelineError> {
+        let mut handles = Vec::with_capacity(targets.len());
+        for (vault_id, service) in targets {
+            let vault_id = vault_id.clone();
+            handles.push((
+                vault_id.clone(),
+                scope.spawn(move || retrieve_vault_readonly(&vault_id, service, question)),
+            ));
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for (vault_id, handle) in handles {
+            match handle.join() {
+                Ok(result) => results.push(result?),
+                Err(_) => {
+                    return Err(PipelineError::InvalidArgument(format!(
+                        "vault retrieval worker for {vault_id} panicked"
+                    )));
+                }
+            }
+        }
+        Ok(results)
+    })?;
+
+    let max_read = targets[0].1.vault.config().budgets.ask_max_read_nodes;
+    let mut vault_ids = Vec::new();
+    let mut trace = RetrieveTrace::default();
+    let mut merged: Vec<RetrievedNode> = Vec::new();
+    for retrieval in retrieved {
+        vault_ids.push(retrieval.vault_id);
+        trace.root_map_read |= retrieval.trace.root_map_read;
+        for topic in retrieval.trace.topics {
+            if !trace.topics.contains(&topic) {
+                trace.topics.push(topic);
+            }
+        }
+        for query in retrieval.trace.search_queries {
+            if !trace.search_queries.contains(&query) {
+                trace.search_queries.push(query);
+            }
+        }
+        for node_id in retrieval.trace.candidate_nodes {
+            if !trace.candidate_nodes.contains(&node_id) {
+                trace.candidate_nodes.push(node_id);
+            }
+        }
+        merged.extend(retrieval.nodes);
+    }
+    merged.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.vault_id.cmp(&right.vault_id))
+            .then_with(|| left.node.id.cmp(&right.node.id))
+    });
+    merged.truncate(max_read);
+    trace.read_nodes = merged.iter().map(|item| item.node.id.clone()).collect();
+
+    if merged.is_empty() {
+        return Ok(AskResult {
+            question: question.to_owned(),
+            answer_markdown: "저장소에서 질문에 대한 근거를 찾지 못했습니다.".to_owned(),
+            used_nodes: Vec::new(),
+            gaps: vec![question.to_owned()],
+            trace,
+            error: None,
+            vault_ids,
+            citations: Vec::new(),
+        });
+    }
+
+    let mut vault_lookup: BTreeMap<&str, &Vault> = BTreeMap::new();
+    for (vault_id, service) in targets {
+        vault_lookup.insert(vault_id.as_str(), &service.vault);
+    }
+    let mut evidence = Vec::new();
+    for item in &merged {
+        if let Some(vault) = vault_lookup.get(item.vault_id.as_str()) {
+            evidence.extend(collect_source_evidence(
+                vault,
+                &item.vault_id,
+                std::slice::from_ref(&item.node),
+            ));
+        }
+    }
+
+    let primary = targets[0].1;
+    let read_ids: Vec<NodeId> = merged.iter().map(|item| item.node.id.clone()).collect();
+    let answer_request = build_multi_answer_request(question, &merged, &evidence);
+    let model_result =
+        primary
+            .provider
+            .complete(primary.model(), answer_request, CancelFlag::default());
+    match model_result {
+        Ok(raw) => match parse_llm_answer(&raw, &read_ids) {
+            Ok(answer) => {
+                trace.answer_ai_used = true;
+                trace.used_nodes = answer.used_nodes.clone();
+                let citations = multi_citations_for(&merged, &answer.used_nodes);
+                Ok(AskResult {
+                    question: question.to_owned(),
+                    answer_markdown: answer.answer_markdown,
+                    used_nodes: answer.used_nodes,
+                    gaps: answer.gaps,
+                    trace,
+                    error: None,
+                    vault_ids,
+                    citations,
+                })
+            }
+            Err(message) => Ok(multi_evidence_fallback(
+                question,
+                &merged,
+                &vault_ids,
+                trace,
+                Some(message),
+            )),
+        },
+        Err(error) => Ok(multi_evidence_fallback(
+            question,
+            &merged,
+            &vault_ids,
+            trace,
+            Some(error.to_string()),
+        )),
+    }
+}
+
+/// Resolve vault ids against a registry and answer across them read-only.
+pub fn vault_ask_registry(
+    question: &str,
+    registry: &Registry,
+    vault_ids: &[String],
+) -> Result<AskResult, PipelineError> {
+    if vault_ids.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "at least one vault id is required".to_owned(),
+        ));
+    }
+    let mut names = Vec::with_capacity(vault_ids.len());
+    let mut services = Vec::with_capacity(vault_ids.len());
+    for selector in vault_ids {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            continue;
+        }
+        let entry = registry
+            .resolve(selector)
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        let service = VaultService::open(&entry.path)?;
+        names.push(entry.id.clone());
+        services.push(service);
+    }
+    if services.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "no valid vault ids were provided".to_owned(),
+        ));
+    }
+    let targets: Vec<(String, &VaultService)> = names.into_iter().zip(services.iter()).collect();
+    vault_ask_multi(question, &targets)
+}
+
+struct TargetRetrieval {
+    vault_id: String,
+    nodes: Vec<RetrievedNode>,
+    trace: RetrieveTrace,
+}
+
+struct RetrievedNode {
+    vault_id: String,
+    score: f64,
+    node: KnowledgeNode,
+}
+
+fn retrieve_vault_readonly(
+    vault_id: &str,
+    service: &VaultService,
+    question: &str,
+) -> Result<TargetRetrieval, PipelineError> {
+    let vault = &service.vault;
+    let root_map_path = vault.maps_dir().join("MAP.md");
+    let root_map = fs::read_to_string(&root_map_path).ok();
+    let map_topics = parse_map_topics(root_map.as_deref());
+    let mut trace = RetrieveTrace {
+        root_map_read: root_map.is_some(),
+        topics: map_topics,
+        ..RetrieveTrace::default()
+    };
+    let (hits, search_queries) = readonly_question_search(vault, question, ASK_CANDIDATE_LIMIT)?;
+    trace.search_queries = search_queries;
+    let mut candidate_ids = Vec::new();
+    for hit in &hits {
+        if !candidate_ids.contains(&hit.node_id) {
+            candidate_ids.push(hit.node_id.clone());
+        }
+    }
+    trace.candidate_nodes = candidate_ids.clone();
+
+    let max_read = vault.config().budgets.ask_max_read_nodes;
+    let mut nodes = Vec::new();
+    for node_id in &candidate_ids {
+        if nodes.len() >= max_read {
+            break;
+        }
+        let Ok(node) = vault.read_node(node_id) else {
+            continue;
+        };
+        if matches!(
+            node.status,
+            NodeStatus::Superseded { .. } | NodeStatus::Archived
+        ) {
+            continue;
+        }
+        let score = hits
+            .iter()
+            .find(|hit| &hit.node_id == node_id)
+            .map(|hit| hit.score)
+            .unwrap_or(0.0);
+        nodes.push(RetrievedNode {
+            vault_id: vault_id.to_owned(),
+            score,
+            node,
+        });
+    }
+    trace.read_nodes = nodes.iter().map(|item| item.node.id.clone()).collect();
+    Ok(TargetRetrieval {
+        vault_id: vault_id.to_owned(),
+        nodes,
+        trace,
+    })
+}
+
+fn readonly_question_search(
+    vault: &Vault,
+    question: &str,
+    limit: usize,
+) -> Result<(Vec<SearchHit>, Vec<String>), PipelineError> {
+    let mut queries = vec![question.to_owned()];
+    let mut hits = readonly_search(vault, question, limit)?;
+    if hits.is_empty() {
+        let mut merged: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+        for token in question.split(|ch: char| !ch.is_alphanumeric()) {
+            let lowered = token.to_lowercase();
+            if lowered.chars().count() < 2 || QUESTION_STOPWORDS.contains(&lowered.as_str()) {
+                continue;
+            }
+            let found = readonly_search(vault, &lowered, limit)?;
+            if found.is_empty() {
+                continue;
+            }
+            queries.push(lowered);
+            for hit in found {
+                match merged.get(&hit.node_id) {
+                    Some(existing) if existing.score >= hit.score => {}
+                    _ => {
+                        merged.insert(hit.node_id.clone(), hit);
+                    }
+                }
+            }
+        }
+        hits = merged.into_values().collect();
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+        hits.truncate(limit);
+    }
+    Ok((hits, queries))
+}
+
+fn readonly_search(
+    vault: &Vault,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tokens: Vec<String> = trimmed
+        .split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needle_full = trimmed.to_lowercase();
+    let mut hits: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+
+    let db_path = index::index_db_path(vault.root());
+    if db_path.is_file()
+        && let Ok(index_hits) = readonly_index_search(&db_path, &tokens, &needle_full)
+    {
+        for hit in index_hits {
+            hits.insert(hit.node_id.clone(), hit);
+        }
+    }
+    if hits.is_empty() {
+        let nodes = vault.read_nodes()?;
+        for node in nodes.values() {
+            if matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            ) {
+                continue;
+            }
+            let topics = node
+                .topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let haystack = format!(
+                "{} {} {} {} {}",
+                node.title,
+                node.summary,
+                node.body,
+                topics,
+                node.entities.join(" ")
+            )
+            .to_lowercase();
+            let score = score_text(&haystack, &tokens, &needle_full);
+            if score > 0.0 {
+                hits.insert(
+                    node.id.clone(),
+                    SearchHit {
+                        node_id: node.id.clone(),
+                        title: node.title.clone(),
+                        summary: node.summary.clone(),
+                        score,
+                        expanded: false,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<SearchHit> = hits.into_values().collect();
+    list.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.node_id.cmp(&right.node_id))
+    });
+    list.truncate(limit);
+    Ok(list)
+}
+
+fn readonly_index_search(
+    db_path: &Path,
+    tokens: &[String],
+    needle_full: &str,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let mut statement = conn
+        .prepare("SELECT node_id, title, summary, entities, body FROM nodes_fts_word")
+        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let (node_id, title, summary, entities, body) =
+            row.map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
+        let haystack = format!("{title} {summary} {entities} {body}").to_lowercase();
+        let score = score_text(&haystack, tokens, needle_full);
+        if score <= 0.0 {
+            continue;
+        }
+        let node_id = NodeId::parse(&node_id)
+            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+        hits.push(SearchHit {
+            node_id,
+            title,
+            summary,
+            score,
+            expanded: false,
+        });
+    }
+    Ok(hits)
+}
+
+fn score_text(haystack: &str, tokens: &[String], needle_full: &str) -> f64 {
+    let mut score = 0.0;
+    if !needle_full.is_empty() && haystack.contains(needle_full) {
+        score += 3.0;
+    }
+    for token in tokens {
+        let count = haystack.matches(token.as_str()).count();
+        if count > 0 {
+            score += count.min(5) as f64;
+        }
+    }
+    if score > 0.0 { score } else { 0.0 }
+}
+
+fn build_multi_answer_request(
+    question: &str,
+    nodes: &[RetrievedNode],
+    evidence: &[SourceEvidence],
+) -> LlmRequest {
+    let mut user = String::new();
+    user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
+    user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
+    user.push_str(
+        "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
+    );
+    user.push_str(
+        "Nodes come from multiple vaults; keep their vault_id attribution in the answer.\n",
+    );
+    user.push_str("Put items you cannot verify from the provided evidence in gaps.\n\n");
+    user.push_str(&format!("Question: {question}\n\n"));
+    user.push_str("Nodes:\n");
+    for (index, item) in nodes.iter().enumerate() {
+        let node = &item.node;
+        user.push_str(&format!(
+            "<node id=\"{}\" vault=\"{}\" index=\"{}\" kind=\"{:?}\" title=\"{}\">\n",
+            node.id,
+            item.vault_id,
+            index + 1,
+            node.kind,
+            node.title.replace('"', "'")
+        ));
+        user.push_str(&format!("Vault: {}\n", item.vault_id));
+        user.push_str(&format!("Summary: {}\n", node.summary));
+        user.push_str(&format!(
+            "Topics: {}\n",
+            node.topics
+                .iter()
+                .map(|topic| topic.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        user.push_str(&format!("Body:\n{}\n", node.body));
+        user.push_str("</node>\n\n");
+    }
+    if !evidence.is_empty() {
+        user.push_str("Source excerpts:\n");
+        for item in evidence {
+            user.push_str(&format!(
+                "- vault={} source={} anchor={}\n{}\n\n",
+                item.vault_id, item.source_id, item.anchor, item.excerpt
+            ));
+        }
+    }
+    LlmRequest {
+        system_prompt: "You answer strictly from retrieved multi-vault evidence and cite node badges with their vault id. Never hallucinate.".to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["answer_markdown", "used_nodes", "gaps", "trace"],
+            "properties": {
+                "answer_markdown": {"type": "string"},
+                "used_nodes": {"type": "array", "items": {"type": "string"}},
+                "gaps": {"type": "array", "items": {"type": "string"}},
+                "trace": {"type": "object"}
+            }
+        })),
+        timeout: LLM_TIMEOUT,
+    }
+}
+
+fn multi_citations_for(nodes: &[RetrievedNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
+    let mut citations = Vec::new();
+    for node_id in used_ids {
+        let Some(item) = nodes.iter().find(|item| &item.node.id == node_id) else {
+            continue;
+        };
+        let mut source_ids = Vec::new();
+        for citation in &item.node.citations {
+            if !source_ids.contains(&citation.source_id) {
+                source_ids.push(citation.source_id.clone());
+            }
+        }
+        citations.push(AskCitation {
+            vault_id: item.vault_id.clone(),
+            node_id: item.node.id.clone(),
+            title: item.node.title.clone(),
+            source_ids,
+        });
+    }
+    citations
+}
+
+fn multi_evidence_fallback(
+    question: &str,
+    nodes: &[RetrievedNode],
+    vault_ids: &[String],
+    mut trace: RetrieveTrace,
+    error: Option<String>,
+) -> AskResult {
+    let mut lines = Vec::new();
+    let mut used_nodes = Vec::new();
+    for (index, item) in nodes.iter().enumerate() {
+        lines.push(format!(
+            "- [{}:{}] ({}) {} - {}",
+            index + 1,
+            item.node.id,
+            item.vault_id,
+            item.node.title,
+            item.node.summary
+        ));
+        used_nodes.push(item.node.id.clone());
+    }
+    trace.used_nodes = used_nodes.clone();
+    let citations = multi_citations_for(nodes, &used_nodes);
+    AskResult {
+        question: question.to_owned(),
+        answer_markdown: lines.join("\n"),
+        used_nodes,
+        gaps: vec![
+            "AI answer generation failed; only stored evidence summaries are shown.".to_owned(),
+        ],
+        trace,
+        error,
+        vault_ids: vault_ids.to_vec(),
+        citations,
+    }
+}
+
+fn fetch_url(url: &str) -> Result<(String, Vec<u8>), PipelineError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(PipelineError::InvalidArgument(format!(
+            "unsupported URL scheme: {trimmed}"
+        )));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(FALLBACK_HTTP_TIMEOUT)
+        .build();
+    let response = agent
+        .get(trimmed)
+        .call()
+        .map_err(|error| PipelineError::HttpClient(error.to_string()))?;
+    let content_type = response
+        .header("content-type")
+        .unwrap_or("text/plain")
+        .to_ascii_lowercase();
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((MAX_URL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| PipelineError::HttpClient(error.to_string()))?;
+    if bytes.len() > MAX_URL_BYTES {
+        return Err(PipelineError::HttpClient(format!(
+            "response exceeds {MAX_URL_BYTES} bytes"
+        )));
+    }
+    let name = url_file_name(trimmed, &content_type);
+    Ok((name, bytes))
+}
+
+fn url_file_name(url: &str, content_type: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let segment = without_query
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let fallback_ext = if content_type.contains("html") {
+        "html"
+    } else if content_type.contains("json") {
+        "json"
+    } else if content_type.contains("markdown") {
+        "md"
+    } else {
+        "txt"
+    };
+    if segment.is_empty() {
+        format!("download.{fallback_ext}")
+    } else if segment.contains('.') {
+        segment
+    } else {
+        format!("{segment}.{fallback_ext}")
+    }
+}

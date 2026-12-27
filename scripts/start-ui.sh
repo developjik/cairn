@@ -1,5 +1,5 @@
 #!/bin/sh
-# Knowledge Studio를 처음 실행하거나 매일 여는 용도로 쓰는 런처.
+# Cairn를 처음 실행하거나 매일 여는 용도로 쓰는 런처.
 # - 릴리스 바이너리가 없으면 한 번 빌드한다.
 # - 지식 보관함(Vault)이 없으면 만든다.
 # - 로컬 UI 서버를 띄우고 기본 브라우저를 연다.
@@ -8,17 +8,17 @@ set -eu
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_DIR"
 
-BIN="$REPO_DIR/target/release/ks"
+BIN="$REPO_DIR/target/release/cairn"
 if [ ! -x "$BIN" ]; then
   if ! command -v cargo >/dev/null 2>&1; then
     echo "Rust(cargo)가 필요합니다. README의 '처음 준비'를 먼저 확인해 주세요." >&2
     exit 1
   fi
   echo "처음 실행이라 앱을 준비하고 있습니다. 잠시만 기다려 주세요..."
-  cargo build --release -p ks-app
+  cargo build --release -p cairn-app
 fi
 
-VAULT=${KS_VAULT:-"$HOME/Documents/Knowledge Studio Vault"}
+VAULT=${CAIRN_VAULT:-"$HOME/Documents/Cairn Vault"}
 if [ ! -f "$VAULT/vault.toml" ]; then
   echo "새 지식 보관함을 만듭니다: $VAULT"
   "$BIN" init "$VAULT" >/dev/null

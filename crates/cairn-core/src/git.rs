@@ -1,0 +1,677 @@
+use crate::domain::{ConflictId, NodeId, SourceId};
+use crate::index::{self, IndexError, SyncReport as IndexSyncReport};
+use crate::map_gen::{self, MapError};
+use crate::vault::{Vault, VaultError, atomic_write};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BATCH_TRAILER: &str = "Knowledge-Studio-Batch: compile";
+
+#[derive(Debug)]
+pub enum GitError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Vault(VaultError),
+    Map(MapError),
+    Index(IndexError),
+    Command {
+        args: Vec<String>,
+        status: Option<i32>,
+        output: String,
+    },
+    NoRemote {
+        root: PathBuf,
+    },
+    DirtyWorktree(Vec<String>),
+    NoCompileCommit,
+    RevertConflict {
+        commit: String,
+        files: Vec<String>,
+    },
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
+            Self::Vault(error) => write!(f, "{error}"),
+            Self::Map(error) => write!(f, "{error}"),
+            Self::Index(error) => write!(f, "{error}"),
+            Self::Command {
+                args,
+                status,
+                output,
+            } => write!(
+                f,
+                "git {} failed (status {}): {output}",
+                args.join(" "),
+                status.map_or_else(|| "signal".to_owned(), |code| code.to_string())
+            ),
+            Self::NoRemote { root } => write!(
+                f,
+                "no git remote is configured for vault at {}",
+                root.display()
+            ),
+            Self::DirtyWorktree(files) => {
+                write!(f, "worktree has uncommitted changes: {}", files.join(", "))
+            }
+            Self::NoCompileCommit => write!(f, "no compile batch commit was found"),
+            Self::RevertConflict { commit, files } => write!(
+                f,
+                "cannot revert commit {commit} because of conflicts: {}",
+                files.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Vault(error) => Some(error),
+            Self::Map(error) => Some(error),
+            Self::Index(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<VaultError> for GitError {
+    fn from(value: VaultError) -> Self {
+        Self::Vault(value)
+    }
+}
+
+impl From<MapError> for GitError {
+    fn from(value: MapError) -> Self {
+        Self::Map(value)
+    }
+}
+
+impl From<IndexError> for GitError {
+    fn from(value: IndexError) -> Self {
+        Self::Index(value)
+    }
+}
+
+fn io_error(path: &Path, source: io::Error) -> GitError {
+    GitError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<Output, GitError> {
+    Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .output()
+        .map_err(|error| io_error(root, error))
+}
+
+fn command_output(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stderr}\n{stdout}"),
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+fn command_error(args: &[&str], output: &Output) -> GitError {
+    GitError::Command {
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        status: output.status.code(),
+        output: command_output(output),
+    }
+}
+
+fn run_git_checked(root: &Path, args: &[&str]) -> Result<Output, GitError> {
+    let output = run_git(root, args)?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(command_error(args, &output))
+    }
+}
+
+fn git_stdout(root: &Path, args: &[&str]) -> Result<String, GitError> {
+    let output = run_git_checked(root, args)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoReport {
+    pub initialized: bool,
+    pub gitignore_updated: bool,
+}
+
+pub fn is_repo(root: &Path) -> bool {
+    root.join(".git").exists()
+}
+
+pub fn ensure_repo(root: impl AsRef<Path>) -> Result<RepoReport, GitError> {
+    let root = root.as_ref();
+    fs::create_dir_all(root).map_err(|error| io_error(root, error))?;
+    let initialized = if is_repo(root) {
+        false
+    } else {
+        run_git_checked(root, &["init", "-b", "main"])?;
+        true
+    };
+    let gitignore_updated = ensure_gitignore(root)?;
+    ensure_identity(root)?;
+    Ok(RepoReport {
+        initialized,
+        gitignore_updated,
+    })
+}
+
+fn ensure_gitignore(root: &Path) -> Result<bool, GitError> {
+    let path = root.join(".gitignore");
+    if path.exists() {
+        let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        if text.lines().any(|line| line.trim() == ".cairn/") {
+            return Ok(false);
+        }
+        let mut next = text;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(".cairn/\n");
+        atomic_write(&path, next.as_bytes())?;
+    } else {
+        atomic_write(&path, b".cairn/\n")?;
+    }
+    Ok(true)
+}
+
+fn ensure_identity(root: &Path) -> Result<(), GitError> {
+    for (key, fallback) in [("user.name", "Cairn"), ("user.email", "cairn@localhost")] {
+        let output = run_git(root, &["config", "--get", key])?;
+        let configured =
+            output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty();
+        if !configured {
+            run_git_checked(root, &["config", key, fallback])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn porcelain_status(root: &Path) -> Result<String, GitError> {
+    let output = run_git_checked(root, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
+}
+
+fn dirty_files_from_status(status: &str) -> Vec<String> {
+    status
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.get(3..)
+                .unwrap_or(line)
+                .trim()
+                .trim_matches('"')
+                .to_owned()
+        })
+        .collect()
+}
+
+pub fn head_commit(root: &Path) -> Result<String, GitError> {
+    git_stdout(root, &["rev-parse", "HEAD"])
+}
+
+fn head_commit_optional(root: &Path) -> Result<Option<String>, GitError> {
+    let output = run_git(root, &["rev-parse", "--verify", "HEAD"])?;
+    if output.status.success() {
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitBatch {
+    pub summary: String,
+    pub source_ids: Vec<SourceId>,
+    pub node_ids: Vec<NodeId>,
+    pub conflict_ids: Vec<ConflictId>,
+}
+
+impl CommitBatch {
+    pub fn new(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitReport {
+    pub committed: bool,
+    pub commit: Option<String>,
+    pub subject: String,
+    pub files: Vec<String>,
+}
+
+pub fn stage_vault_changes(root: &Path) -> Result<(), GitError> {
+    run_git_checked(root, &["add", "-A", "--", "."])?;
+    Ok(())
+}
+
+pub fn staged_files(root: &Path) -> Result<Vec<String>, GitError> {
+    let output = run_git_checked(root, &["diff", "--cached", "--name-only"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn commit_staged(root: &Path, message: &str) -> Result<Option<String>, GitError> {
+    ensure_repo(root)?;
+    let files = staged_files(root)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    run_git_checked(root, &["commit", "-m", message])?;
+    Ok(Some(head_commit(root)?))
+}
+
+pub fn auto_commit(vault: &Vault, batch: &CommitBatch) -> Result<CommitReport, GitError> {
+    let root = vault.root();
+    ensure_repo(root)?;
+    let summary = batch.summary.replace(['\r', '\n'], " ").trim().to_owned();
+    let summary = if summary.is_empty() {
+        "vault batch".to_owned()
+    } else {
+        summary
+    };
+    let subject = format!("cairn: compile - {summary}");
+    if !vault.config().git.auto_commit {
+        return Ok(CommitReport {
+            committed: false,
+            commit: head_commit_optional(root)?,
+            subject,
+            files: Vec::new(),
+        });
+    }
+
+    stage_vault_changes(root)?;
+    let files = staged_files(root)?;
+    if files.is_empty() {
+        return Ok(CommitReport {
+            committed: false,
+            commit: head_commit_optional(root)?,
+            subject,
+            files,
+        });
+    }
+    let message = structured_message(&subject, batch);
+    run_git_checked(root, &["commit", "-m", &message])?;
+    let commit = head_commit(root)?;
+    Ok(CommitReport {
+        committed: true,
+        commit: Some(commit),
+        subject,
+        files,
+    })
+}
+
+fn structured_message(subject: &str, batch: &CommitBatch) -> String {
+    let mut message = format!("{subject}\n\n{BATCH_TRAILER}\n");
+    if !batch.source_ids.is_empty() {
+        let ids = batch
+            .source_ids
+            .iter()
+            .map(SourceId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!("Knowledge-Studio-Sources: {ids}\n"));
+    }
+    if !batch.node_ids.is_empty() {
+        let ids = batch
+            .node_ids
+            .iter()
+            .map(NodeId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!("Knowledge-Studio-Nodes: {ids}\n"));
+    }
+    if !batch.conflict_ids.is_empty() {
+        let ids = batch
+            .conflict_ids
+            .iter()
+            .map(ConflictId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!("Knowledge-Studio-Conflicts: {ids}\n"));
+    }
+    message
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertReport {
+    pub reverted_commit: String,
+    pub revert_commit: String,
+    pub files: Vec<String>,
+}
+
+pub fn revert_commit(vault: &Vault) -> Result<RevertReport, GitError> {
+    let root = vault.root();
+    ensure_repo(root)?;
+    let status = porcelain_status(root)?;
+    if !status.is_empty() {
+        return Err(GitError::DirtyWorktree(dirty_files_from_status(&status)));
+    }
+    let log = git_stdout(
+        root,
+        &[
+            "log",
+            "--format=%H",
+            "--grep=Knowledge-Studio-Batch: compile",
+            "-n",
+            "1",
+        ],
+    )?;
+    let target = log
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or(GitError::NoCompileCommit)?;
+
+    let output = run_git(root, &["revert", "--no-edit", &target])?;
+    if !output.status.success() {
+        let files = unmerged_files(root)?;
+        abort_revert(root)?;
+        if files.is_empty() {
+            return Err(command_error(&["revert", "--no-edit", &target], &output));
+        }
+        return Err(GitError::RevertConflict {
+            commit: target,
+            files,
+        });
+    }
+    let revert_commit = head_commit(root)?;
+    let files_output = run_git_checked(
+        root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            &revert_commit,
+        ],
+    )?;
+    let files = String::from_utf8_lossy(&files_output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(RevertReport {
+        reverted_commit: target,
+        revert_commit,
+        files,
+    })
+}
+
+fn abort_revert(root: &Path) -> Result<(), GitError> {
+    let output = run_git(root, &["revert", "--abort"])?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let combined = command_output(&output).to_ascii_lowercase();
+    if combined.contains("no revert in progress") {
+        return Ok(());
+    }
+    Err(command_error(&["revert", "--abort"], &output))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOutcome {
+    UpToDate,
+    Synced,
+    MapConflictsResolved,
+    ConflictAborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub remote: String,
+    pub branch: String,
+    pub outcome: SyncOutcome,
+    pub rebased: bool,
+    pub pushed: bool,
+    pub resolved_map_conflicts: Vec<String>,
+    pub conflict_files: Vec<String>,
+    pub worktree_clean: bool,
+    pub index: Option<IndexSyncReport>,
+}
+
+pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
+    let root = vault.root();
+    ensure_repo(root)?;
+    let remote = resolve_remote(root, &vault.config().git.remote)?;
+    let branch = resolve_branch(root, &vault.config().git.branch)?;
+
+    let status = porcelain_status(root)?;
+    if !status.is_empty() {
+        return Err(GitError::DirtyWorktree(dirty_files_from_status(&status)));
+    }
+
+    run_git_checked(root, &["fetch", &remote])?;
+    let head_before = head_commit(root)?;
+    let has_remote_branch = remote_branch_exists(root, &remote, &branch)?;
+
+    let mut resolved_map_conflicts = Vec::new();
+    if has_remote_branch {
+        let pull_args = ["pull", "--rebase", remote.as_str(), branch.as_str()];
+        let mut output = run_git(root, &pull_args)?;
+        loop {
+            if output.status.success() {
+                break;
+            }
+            let unmerged = unmerged_files(root)?;
+            if !unmerged.is_empty() {
+                if unmerged.iter().all(|path| is_map_markdown(path)) {
+                    merge_map_conflicts(&mut resolved_map_conflicts, &unmerged);
+                    if let Err(error) = map_gen::rebuild_maps(vault) {
+                        let _ = abort_rebase(root);
+                        return Err(GitError::Map(error));
+                    }
+                    if let Err(error) = run_git_checked(root, &["add", "-A", "--", "maps"]) {
+                        let _ = abort_rebase(root);
+                        return Err(error);
+                    }
+                    let continue_args = ["rebase", "--continue"];
+                    output = match run_git(root, &continue_args) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let _ = abort_rebase(root);
+                            return Err(error);
+                        }
+                    };
+                    continue;
+                }
+                abort_rebase(root)?;
+                let worktree_clean = porcelain_status(root)?.is_empty();
+                return Ok(SyncReport {
+                    remote,
+                    branch,
+                    outcome: SyncOutcome::ConflictAborted,
+                    rebased: false,
+                    pushed: false,
+                    resolved_map_conflicts: Vec::new(),
+                    conflict_files: unmerged,
+                    worktree_clean,
+                    index: None,
+                });
+            }
+            let combined = command_output(&output).to_ascii_lowercase();
+            if is_empty_rebase_hint(&combined) {
+                let skip_args = ["rebase", "--skip"];
+                output = match run_git(root, &skip_args) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let _ = abort_rebase(root);
+                        return Err(error);
+                    }
+                };
+                continue;
+            }
+            let _ = abort_rebase(root);
+            return Err(command_error(&pull_args, &output));
+        }
+    }
+
+    let head_after = head_commit(root)?;
+    let rebased = head_before != head_after;
+    let index_report = index::sync(vault)?;
+
+    let refspec = format!("HEAD:{branch}");
+    let push_args = ["push", remote.as_str(), refspec.as_str()];
+    let push = run_git(root, &push_args)?;
+    if !push.status.success() {
+        return Err(command_error(&push_args, &push));
+    }
+    let final_status = porcelain_status(root)?;
+    let outcome = if !resolved_map_conflicts.is_empty() {
+        SyncOutcome::MapConflictsResolved
+    } else if rebased {
+        SyncOutcome::Synced
+    } else {
+        SyncOutcome::UpToDate
+    };
+    Ok(SyncReport {
+        remote,
+        branch,
+        outcome,
+        rebased,
+        pushed: true,
+        resolved_map_conflicts,
+        conflict_files: Vec::new(),
+        worktree_clean: final_status.is_empty(),
+        index: Some(index_report),
+    })
+}
+
+fn resolve_remote(root: &Path, configured: &str) -> Result<String, GitError> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        return Ok(configured.to_owned());
+    }
+    let output = run_git_checked(root, &["remote"])?;
+    let names = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if names.iter().any(|name| name == "origin") {
+        return Ok("origin".to_owned());
+    }
+    if names.len() == 1 {
+        return Ok(names[0].clone());
+    }
+    Err(GitError::NoRemote {
+        root: root.to_path_buf(),
+    })
+}
+
+fn resolve_branch(root: &Path, configured: &str) -> Result<String, GitError> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        return Ok(configured.to_owned());
+    }
+    let output = run_git(root, &["symbolic-ref", "--short", "HEAD"])?;
+    if output.status.success() {
+        let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !branch.is_empty() {
+            return Ok(branch);
+        }
+    }
+    Ok("main".to_owned())
+}
+
+fn remote_branch_exists(root: &Path, remote: &str, branch: &str) -> Result<bool, GitError> {
+    let args = ["ls-remote", "--heads", remote, branch];
+    let output = run_git(root, &args)?;
+    if !output.status.success() {
+        return Err(command_error(&args, &output));
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+fn unmerged_files(root: &Path) -> Result<Vec<String>, GitError> {
+    let args = ["diff", "--name-only", "--diff-filter=U", "-z"];
+    let output = run_git_checked(root, &args)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut files = text
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn is_map_markdown(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("maps/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest.ends_with(".md")
+}
+
+fn merge_map_conflicts(resolved: &mut Vec<String>, files: &[String]) {
+    for path in files {
+        if !resolved.contains(path) {
+            resolved.push(path.clone());
+        }
+    }
+    resolved.sort();
+}
+
+fn is_empty_rebase_hint(output_lower: &str) -> bool {
+    output_lower.contains("no changes")
+        || output_lower.contains("nothing to commit")
+        || output_lower.contains("already introduced the same changes")
+        || output_lower.contains("rebase --skip")
+}
+
+fn abort_rebase(root: &Path) -> Result<(), GitError> {
+    let output = run_git(root, &["rebase", "--abort"])?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let combined = command_output(&output).to_ascii_lowercase();
+    if combined.contains("no rebase in progress") {
+        return Ok(());
+    }
+    Err(command_error(&["rebase", "--abort"], &output))
+}

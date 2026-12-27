@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cairn</title>
+  <link rel="icon" href="/favicon.svg?token=__CAIRN_TOKEN__" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css?token=__CAIRN_TOKEN__">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <div class="brand-text">
+          <h1>Cairn</h1>
+          <span id="vault-name" class="vault-name">vault</span>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="주요 화면">
+        <button class="tab active" role="tab" data-tab="map" data-testid="tab-map" aria-selected="true">
+          <span class="tab-label">지식 지도</span><span class="tab-sub">Map</span>
+        </button>
+        <button class="tab" role="tab" data-tab="ingest" data-testid="tab-ingest" aria-selected="false">
+          <span class="tab-label">투입 · 컴파일</span><span class="tab-sub">Ingest</span>
+        </button>
+        <button class="tab" role="tab" data-tab="ask" data-testid="tab-ask" aria-selected="false">
+          <span class="tab-label">근거 질문</span><span class="tab-sub">Ask</span>
+        </button>
+        <button class="tab" role="tab" data-tab="review" data-testid="tab-review" aria-selected="false">
+          <span class="tab-label">검토 · 상태</span><span class="tab-sub">Review &amp; Health</span>
+        </button>
+      </nav>
+      <div class="statusbar" id="statusbar" data-testid="statusbar" aria-live="polite">
+        <span class="chip skeleton">노드 …</span>
+        <span class="chip skeleton">대기열 …</span>
+        <span class="chip skeleton">만료 …</span>
+        <span class="chip skeleton">Git …</span>
+        <span class="chip skeleton">LLM …</span>
+      </div>
+    </header>
+
+    <main class="views">
+      <section id="view-map" class="view active" role="tabpanel" aria-label="지식 지도">
+        <div class="view-header">
+          <div>
+            <h2>지식 지도</h2>
+            <p id="map-subtitle" class="muted">주제 클러스터를 선택해 요약과 출처를 읽습니다.</p>
+          </div>
+          <div class="actions">
+            <span id="map-root-tokens" class="meta-pill">0 tokens</span>
+            <button id="map-refresh" class="btn ghost" type="button">새로고침</button>
+          </div>
+        </div>
+        <div class="map-layout">
+          <div class="panel map-canvas-panel">
+            <div id="map-svg-wrap" class="svg-wrap">
+              <svg id="map-svg" data-testid="map-svg" viewBox="0 0 900 620" role="img" aria-label="주제 클러스터 지식 지도"></svg>
+            </div>
+            <div class="legend">
+              <span><i class="dot node"></i>활성 노드</span>
+              <span><i class="dot warn"></i>열린 모순</span>
+              <span><i class="line"></i>주제 간 연결</span>
+            </div>
+          </div>
+          <aside class="panel read-panel" id="map-read-panel" data-testid="map-read-panel">
+            <div class="empty-state">
+              <div class="empty-icon">◎</div>
+              <h3>주제를 선택하세요</h3>
+              <p>왼쪽 지도에서 주제 카드를 클릭하면 요약, 노드, 출처 읽기 패널이 여기에 열립니다.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-ingest" class="view" role="tabpanel" aria-label="투입과 컴파일">
+        <div class="view-header">
+          <div>
+            <h2>투입과 컴파일</h2>
+            <p class="muted">원본을 저장하면 해시 고정 후 AI 패치와 결정적 검증, Git 커밋이 순서대로 진행됩니다.</p>
+          </div>
+          <div class="actions">
+            <span id="sse-pill" class="meta-pill live" data-testid="sse-status">SSE 연결 중…</span>
+            <button id="compile-now" class="btn ghost" type="button">대기열 컴파일</button>
+          </div>
+        </div>
+        <div class="ingest-layout">
+          <div class="panel input-panel">
+            <div id="dropzone" class="dropzone" data-testid="dropzone" tabindex="0" role="button" aria-label="파일을 끌어다 놓거나 클릭해 선택">
+              <input id="file-input" data-testid="file-input" type="file" multiple hidden accept=".md,.markdown,.txt,.json,.csv,.yaml,.yml,.toml,.rs,.ts,.tsx,.js,.jsx,.py,.go,.java,.sql,.html,.css">
+              <div class="drop-icon">⇧</div>
+              <strong>파일을 여기로 드래그앤드롭</strong>
+              <span>또는 클릭해 문서 선택 (Markdown, TXT, JSON, 코드)</span>
+            </div>
+            <div class="form-block">
+              <label for="paste-text">텍스트 붙여넣기</label>
+              <input id="paste-name" class="input" type="text" placeholder="파일 이름 (예: 예약정책.md)" value="pasted-note.md">
+              <textarea id="paste-text" class="textarea" rows="5" placeholder="지식으로 저장할 내용을 붙여넣으세요…"></textarea>
+              <button id="paste-submit" class="btn primary" type="button">텍스트 수집 및 컴파일</button>
+            </div>
+            <div class="form-block">
+              <label for="url-input">URL 수집</label>
+              <div class="inline-row">
+                <input id="url-input" class="input" type="url" placeholder="https://example.com/document.md">
+                <button id="url-submit" class="btn" type="button">가져오기</button>
+              </div>
+            </div>
+            <div id="ingest-error" class="error-banner hidden" role="alert"></div>
+            <div id="recent-sources" class="recent-sources"></div>
+          </div>
+          <div class="panel pipeline-panel">
+            <div class="panel-heading">
+              <h3>파이프라인 진행</h3>
+              <span id="run-id-label" class="muted small"></span>
+            </div>
+            <ol class="steps" id="ingest-steps" data-testid="ingest-steps">
+              <li class="step" data-stage="1" data-testid="stage-1">
+                <span class="step-index">1</span>
+                <div class="step-body"><strong>원본 해시 저장</strong><span class="step-msg">대기 중</span></div>
+                <span class="step-state">○</span>
+              </li>
+              <li class="step" data-stage="2" data-testid="stage-2">
+                <span class="step-index">2</span>
+                <div class="step-body"><strong>AI 패치 생성</strong><span class="step-msg">대기 중</span></div>
+                <span class="step-state">○</span>
+              </li>
+              <li class="step" data-stage="3" data-testid="stage-3">
+                <span class="step-index">3</span>
+                <div class="step-body"><strong>커밋 게이트 검증</strong><span class="step-msg">대기 중</span></div>
+                <span class="step-state">○</span>
+              </li>
+              <li class="step" data-stage="4" data-testid="stage-4">
+                <span class="step-index">4</span>
+                <div class="step-body"><strong>Git 커밋</strong><span class="step-msg">대기 중</span></div>
+                <span class="step-state">○</span>
+              </li>
+            </ol>
+            <div id="summary-card" class="summary-card hidden" data-testid="summary-card">
+              <div class="summary-top">
+                <div>
+                  <span class="eyebrow">컴파일 완료</span>
+                  <h3 id="summary-message">변경 요약</h3>
+                </div>
+                <span id="summary-commit" class="hash-pill">—</span>
+              </div>
+              <div class="summary-grid">
+                <div class="metric added"><span id="summary-added">0</span><small>추가 노드</small></div>
+                <div class="metric updated"><span id="summary-updated">0</span><small>갱신</small></div>
+                <div class="metric superseded"><span id="summary-superseded">0</span><small>대체</small></div>
+                <div class="metric conflicts"><span id="summary-conflicts">0</span><small>모순</small></div>
+              </div>
+              <div class="summary-footer">
+                <span id="summary-pending" class="muted small"></span>
+                <button id="revert-button" class="btn danger" data-testid="revert-button" type="button">원클릭 되돌리기 (git revert)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-ask" class="view" role="tabpanel" aria-label="근거 추적 질문">
+        <div class="view-header">
+          <div>
+            <h2>근거 추적 질문</h2>
+            <p class="muted">질문이 지도 위 어느 주제와 노드를 거쳐 답변되었는지 추적합니다.</p>
+          </div>
+        </div>
+        <div class="ask-layout">
+          <div class="panel ask-map-panel">
+            <div class="panel-heading">
+              <h3>탐색 경로</h3>
+              <span id="trace-summary" class="muted small">질문을 실행하면 경로가 강조됩니다.</span>
+            </div>
+            <div class="svg-wrap compact">
+              <svg id="ask-map-svg" data-testid="ask-map-svg" viewBox="0 0 900 620" role="img" aria-label="질문 탐색 경로 지도"></svg>
+            </div>
+            <div id="trace-chips" class="trace-chips"></div>
+          </div>
+          <div class="ask-main">
+            <div class="panel ask-panel">
+              <div class="ask-input-row">
+                <textarea id="ask-input" data-testid="ask-input" class="textarea" rows="2" placeholder="저장된 지식에 대해 질문하세요… (예: 주문 부분 예약 정책은 무엇인가?)"></textarea>
+                <button id="ask-submit" class="btn primary" data-testid="ask-submit" type="button">질문하기</button>
+              </div>
+              <div id="ask-error" class="error-banner hidden" role="alert"></div>
+              <div id="answer-card" class="answer-card hidden" data-testid="answer-card">
+                <div class="answer-head"><span class="eyebrow">근거 답변</span><span id="answer-model-note" class="muted small"></span></div>
+                <div id="answer-body" class="answer-body" data-testid="answer"></div>
+                <div id="gaps-banner" class="gaps-banner hidden" data-testid="gaps-banner">
+                  <strong>저장소에서 확인되지 않은 내용</strong>
+                  <ul id="gaps-list"></ul>
+                </div>
+                <div id="used-nodes" class="used-nodes"></div>
+              </div>
+              <div id="ask-empty" class="empty-state small">
+                <div class="empty-icon">?</div>
+                <p>답변의 <code>[N:&lt;id&gt;]</code> 인용 배지를 클릭하면 오른쪽 아래 원본 발췌 패널이 열립니다.</p>
+              </div>
+            </div>
+            <div class="panel source-panel" id="ask-source-panel" data-testid="source-panel">
+              <div class="panel-heading">
+                <h3>원본 발췌</h3>
+                <span id="source-panel-meta" class="muted small">인용 배지를 선택하세요</span>
+              </div>
+              <div id="source-panel-body" class="source-panel-body">
+                <div class="empty-state small">
+                  <p>노드의 출처와 앵커를 불러오면 해당 문맥이 하이라이트됩니다.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-review" class="view" role="tabpanel" aria-label="모순과 건강 상태">
+        <div class="view-header">
+          <div>
+            <h2>모순과 건강 상태</h2>
+            <p class="muted">열린 모순을 좌우 비교로 검토하고 결정적 해소 커밋을 남깁니다.</p>
+          </div>
+          <div class="actions">
+            <button id="sync-button" class="btn" type="button">Git 동기화</button>
+            <button id="review-refresh" class="btn ghost" type="button">새로고침</button>
+          </div>
+        </div>
+        <div class="health-grid" id="health-grid"></div>
+        <div class="review-heading">
+          <h3>열린 모순 <span id="open-conflict-count" class="count-badge" data-testid="open-conflict-count">0</span></h3>
+          <span class="muted small">A 채택 / B 채택은 패자를 Superseded로 보존하고, 조건부 공존은 양쪽을 유지합니다.</span>
+        </div>
+        <div id="conflicts-list" class="conflicts-list" data-testid="conflicts-list"></div>
+        <div id="resolved-section" class="resolved-section"></div>
+      </section>
+    </main>
+
+    <div id="source-drawer" class="drawer hidden" aria-hidden="true">
+      <div class="drawer-card">
+        <div class="drawer-head">
+          <h3>원본 발췌</h3>
+          <button id="drawer-close" class="btn ghost small" type="button" aria-label="닫기">✕</button>
+        </div>
+        <div id="drawer-meta" class="muted small"></div>
+        <div id="drawer-body" class="source-panel-body"></div>
+      </div>
+    </div>
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  </div>
+  <script>window.CAIRN_TOKEN = "__CAIRN_TOKEN__";</script>
+  <script src="/app.js?token=__CAIRN_TOKEN__"></script>
+</body>
+</html>
