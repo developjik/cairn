@@ -121,6 +121,37 @@ fn validate_patch_language(patch: &VaultPatch, language: &str) -> Result<(), Str
     }
 }
 
+fn validate_patch_batch_coverage(batch: &[SourceId], patch: &VaultPatch) -> Result<(), String> {
+    let mut cited = BTreeSet::new();
+    for op in &patch.ops {
+        let node = match op {
+            PatchOp::CreateNode(node) => Some(node),
+            PatchOp::UpdateNode { next, .. } => Some(next),
+            PatchOp::SupersedeNode { new_node, .. } => Some(new_node),
+            PatchOp::CreateConflict { .. } => None,
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        for citation in &node.citations {
+            cited.insert(citation.source_id.clone());
+        }
+    }
+    let missing: Vec<String> = batch
+        .iter()
+        .filter(|source_id| !cited.contains(*source_id))
+        .map(|source_id| source_id.as_str().to_owned())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "VaultPatch does not cite every batch source: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
 fn answer_matches_language(answer_markdown: &str, language: &str) -> bool {
     text_matches_language(answer_markdown, language)
 }
@@ -1260,7 +1291,9 @@ impl VaultService {
                 continue;
             }
 
-            if let Err(message) = validate_patch_language(&patch, &default_language) {
+            let patch_checks = validate_patch_language(&patch, &default_language)
+                .and_then(|()| validate_patch_batch_coverage(&batch, &patch));
+            if let Err(message) = patch_checks {
                 mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
                 emit(CompileProgress {
@@ -2283,15 +2316,45 @@ fn normalize_llm_node_value(
     }
     if let Some(Value::String(state)) = node.get("status") {
         let state = state.trim().to_ascii_lowercase();
+        let state = if state.is_empty() {
+            "active".to_owned()
+        } else {
+            state
+        };
         node.insert("status".to_owned(), serde_json::json!({"state": state}));
+    } else if node.get("status").is_none_or(Value::is_null) {
+        node.insert("status".to_owned(), serde_json::json!({"state": "active"}));
     }
     if let Some(Value::String(kind)) = node.get("kind") {
         let kind = kind.trim().to_ascii_lowercase();
+        let kind = if kind.is_empty() {
+            "concept".to_owned()
+        } else {
+            kind
+        };
         node.insert("kind".to_owned(), Value::String(kind));
+    } else if node.get("kind").is_none_or(Value::is_null) {
+        node.insert("kind".to_owned(), Value::String("concept".to_owned()));
     }
     if let Some(Value::String(confidence)) = node.get("confidence") {
         let confidence = confidence.trim().to_ascii_lowercase();
+        let confidence = if confidence.is_empty() {
+            "medium".to_owned()
+        } else {
+            confidence
+        };
         node.insert("confidence".to_owned(), Value::String(confidence));
+    } else if node.get("confidence").is_none_or(Value::is_null) {
+        node.insert("confidence".to_owned(), Value::String("medium".to_owned()));
+    }
+    if node.get("valid_until").is_none() {
+        node.insert("valid_until".to_owned(), Value::Null);
+    }
+    if node.get("entities").is_none_or(Value::is_null) {
+        node.insert("entities".to_owned(), serde_json::json!([]));
+    }
+    if node.get("links").is_none_or(Value::is_null) {
+        node.insert("links".to_owned(), serde_json::json!([]));
     }
     if node.get("updated_at").is_none_or(Value::is_null) {
         node.insert("updated_at".to_owned(), serde_json::json!(now_unix()));

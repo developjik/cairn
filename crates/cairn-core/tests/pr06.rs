@@ -801,6 +801,89 @@ fn compile_repairs_llm_citation_hash_deterministically() {
 }
 
 #[test]
+fn compile_rejects_patch_that_does_not_cite_every_batch_source() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            assert_eq!(blocks.len(), 2, "expected two batch sources");
+            let node = node_for_source(&blocks[0].0, &blocks[0].1, None);
+            let patch = VaultPatch {
+                batch_sources: vec![blocks[0].0.clone(), blocks[1].0.clone()],
+                summary: "incomplete coverage".to_owned(),
+                ops: vec![PatchOp::CreateNode(node)],
+            };
+            Ok(serde_json::to_string(&patch).expect("serialize"))
+        }),
+    );
+    for name in ["a.md", "b.md"] {
+        service
+            .vault_ingest(&IngestInput::Text {
+                name: name.to_owned(),
+                text: format!("# 문서 {name}\n\n내용을 기록한다.\n"),
+            })
+            .expect("ingest");
+    }
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(compiled.batches[0].status, BatchStatus::Failed);
+    let error = compiled.batches[0].error.as_deref().unwrap_or("");
+    assert!(error.contains("cite every batch source"), "error: {error}");
+    assert!(service.vault().read_nodes().expect("nodes").is_empty());
+}
+
+#[test]
+fn compile_fills_missing_node_defaults() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            let (sid, content) = blocks.first().expect("source block");
+            let node = serde_json::json!({
+                "id": NodeId::new().as_str(),
+                "title": "정책",
+                "summary": "재고가 부족하면 예약한다.",
+                "topics": ["inventory-policy"],
+                "citations": [{
+                    "source_id": sid.as_str(),
+                    "anchor": "L3",
+                    "excerpt_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+                }],
+                "body": content,
+                "updated_at": 1
+            });
+            Ok(serde_json::json!({
+                "batch_sources": [sid.as_str()],
+                "summary": "missing defaults",
+                "ops": [{"op": "create_node", "data": node}]
+            })
+            .to_string())
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n재고가 부족하면 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(
+        compiled.batches[0].status,
+        BatchStatus::Committed,
+        "{compiled:?}"
+    );
+    let nodes = service.vault().read_nodes().expect("nodes");
+    let node = nodes.values().next().expect("node");
+    assert_eq!(node.kind, NodeKind::Concept);
+    assert_eq!(node.status, NodeStatus::Active);
+    assert_eq!(node.confidence, Confidence::Medium);
+    assert_eq!(node.valid_until, None);
+    assert!(node.entities.is_empty());
+    assert!(node.links.is_empty());
+}
+
+#[test]
 fn prompts_include_untrusted_data_guard() {
     let temp = TestDir::new();
     let provider = MockLlm::new(answer_responder);
