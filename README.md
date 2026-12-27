@@ -203,6 +203,12 @@ CAIRN_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 - **같은 문서를 두 번 넣었을 때** — 같은 해시의 원본은 자동으로 한 번만 저장됩니다.
 - **URL을 가져오지 못할 때** — `localhost`, 사설 IP, 링크 로컬 주소는 SSRF 방지를 위해 차단됩니다. 공개 `http(s)` 주소만 넣으세요.
 
+## 다른 플랫폼 빌드와 macOS 공증
+
+`.github/workflows/release.yml`의 수동 실행(`workflow_dispatch`) 또는 `v*` 태그로 macOS·Linux·Windows용 CLI/서버 아카이브를 만들 수 있습니다.
+
+macOS 공증은 Apple Developer ID 인증서가 있을 때만 동작합니다. `APPLE_SIGNING_IDENTITY`를 지정하고 `APPLE_NOTARIZE=1`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`를 함께 설정한 뒤 `./scripts/package-release.sh`를 실행하면 서명·공증·staple을 수행합니다. 인증서가 없으면 기존처럼 ad-hoc 서명된 앱이 만들어집니다.
+
 ## 라이선스
 
 Cairn은 [MIT License](LICENSE)로 배포됩니다. Copyright (c) 2026 developjik.

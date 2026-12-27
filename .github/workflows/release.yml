@@ -1,0 +1,61 @@
+name: Build release archives
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: ./scripts/package-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-macos
+          path: |
+            dist/Cairn-*-macos-universal.zip
+            dist/cairn-*-macos-universal.tar.gz
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - run: cargo build --release -p cairn-cli -p cairn-server
+      - run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/cairn-cli/Cargo.toml | head -1)
+          mkdir -p dist/linux
+          cp target/release/cairn target/release/cairnd README.md LICENSE dist/linux/
+          tar -czf "dist/cairn-${VERSION}-linux-x86_64.tar.gz" -C dist/linux .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-linux
+          path: dist/cairn-*-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - run: cargo build --release -p cairn-cli -p cairn-server
+      - shell: pwsh
+        run: |
+          $version = (Select-String -Path crates/cairn-cli/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item target/release/cairn.exe, target/release/cairnd.exe, README.md, LICENSE dist/windows/
+          Compress-Archive -Path dist/windows/* -DestinationPath "dist/cairn-${version}-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-windows
+          path: dist/cairn-*-windows-x86_64.zip

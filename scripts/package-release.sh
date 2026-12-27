@@ -80,13 +80,32 @@ exec "${BIN}" --vault "${VAULT}" "$@"
 EOF
 chmod +x "$APP/Contents/MacOS/Cairn"
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  echo "signing Cairn.app with ${APPLE_SIGNING_IDENTITY}"
+  codesign --force --deep --options runtime --sign "${APPLE_SIGNING_IDENTITY}" "$APP"
+else
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+fi
 
 ZIP="$DIST/Cairn-${VERSION}-macos-universal.zip"
 TARBALL="$DIST/cairn-${VERSION}-macos-universal.tar.gz"
 rm -f "$ZIP" "$TARBALL"
 (cd "$STAGE" && zip -qry "$ZIP" "Cairn.app")
 tar -czf "$TARBALL" -C "$CLI_STAGE" README.md cairn cairnd
+
+if [ -n "${APPLE_NOTARIZE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  : "${APPLE_ID:?APPLE_ID is required for notarization}"
+  : "${APPLE_TEAM_ID:?APPLE_TEAM_ID is required for notarization}"
+  : "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD is required for notarization}"
+  xcrun notarytool submit "$ZIP" \
+    --apple-id "$APPLE_ID" \
+    --team-id "$APPLE_TEAM_ID" \
+    --password "$APPLE_APP_PASSWORD" \
+    --wait
+  xcrun stapler staple "$APP"
+  rm -f "$ZIP"
+  (cd "$STAGE" && zip -qry "$ZIP" "Cairn.app")
+fi
 
 rm -rf "$STAGE"
 
