@@ -13,6 +13,7 @@
     status: null,
     conflicts: null,
     runId: null,
+    compiling: false,
     lastAsk: null,
     sse: null,
     recentSources: [],
@@ -141,10 +142,12 @@
     if (!bar || !status) return;
     const stale = (status.stale_nodes || []).length;
     const expiring = (status.expiring_soon || []).length;
+    const failed = (status.failed_queue || []).length;
     const git = status.git || {};
     bar.innerHTML = `
       <span class="chip" data-testid="status-nodes"><span class="chip-label">노드</span>${status.node_count}</span>
       <span class="chip ${status.pending_queue ? 'warn' : ''}" data-testid="status-queue"><span class="chip-label">대기열</span>${status.pending_queue}</span>
+      ${failed ? `<span class="chip warn" data-testid="status-failed"><span class="chip-label">실패</span>${failed}</span>` : ''}
       <span class="chip ${stale + expiring ? 'warn' : ''}" data-testid="status-stale"><span class="chip-label">만료·예정</span>${stale + expiring}</span>
       <span class="chip ${git.dirty ? 'warn' : 'ok'}" data-testid="status-git"><span class="chip-label">Git</span>${esc(git.branch || '—')} · ${git.is_repo ? (git.dirty ? '변경' : '깨끗') : '없음'}</span>
       <span class="chip accent" data-testid="status-llm"><span class="chip-label">LLM</span>${esc(status.llm_adapter || '—')}</span>
@@ -804,23 +807,85 @@
     if (revert) revert.disabled = !commit;
   }
 
+  function newRunId() {
+    return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function setCompiling(active) {
+    state.compiling = active;
+    const cancel = $('#compile-cancel');
+    if (cancel) {
+      cancel.classList.toggle('hidden', !active);
+      cancel.disabled = false;
+      cancel.textContent = '컴파일 취소';
+    }
+    const compileBtn = $('#compile-now');
+    if (compileBtn) compileBtn.disabled = active;
+  }
+
+  async function cancelCompile() {
+    if (!state.runId) return;
+    const button = $('#compile-cancel');
+    if (button) {
+      button.disabled = true;
+      button.textContent = '취소 중…';
+    }
+    try {
+      const result = await api('/api/compile/cancel', {
+        method: 'POST',
+        body: { run_id: state.runId },
+      });
+      toast(result.cancelled ? '컴파일 취소를 요청했습니다.' : '실행 중인 컴파일이 없습니다.');
+    } catch (error) {
+      toast(error.message, 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
   async function compileNow(runId) {
     clearIngestError();
+    const activeRunId = runId || newRunId();
+    state.runId = activeRunId;
+    const label = $('#run-id-label');
+    if (label) label.textContent = activeRunId;
+    setCompiling(true);
     try {
       const response = await api('/api/compile', {
         method: 'POST',
-        body: { run_id: runId || null },
+        body: { run_id: activeRunId },
       });
-      state.runId = response.run_id || runId || null;
-      const label = $('#run-id-label');
+      state.runId = response.run_id || activeRunId;
       if (label) label.textContent = state.runId || '';
       const summary = response.summary || {};
       const batches = response.batches || [];
       const compiled = response.compiled_sources || [];
-      setStage(2, 'done', `${batches.length}개 배치 · 원본 ${compiled.length}개`);
-      setStage(3, 'done', `노드 ${summary.added ?? 0} 추가 · ${summary.superseded ?? 0} 대체 · 모순 ${summary.conflicts ?? 0}`);
-      const ok = !response.rate_limited && !(summary.errors && summary.errors.length);
-      setStage(4, ok ? 'done' : 'error', summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음'));
+      const errors = summary.errors || [];
+      const cancelled = response.cancelled || summary.cancelled;
+      if (cancelled) {
+        setStage(2, 'error', '컴파일이 취소되었습니다.');
+        setStage(3, 'error', '커밋 게이트 검증 중단');
+        setStage(
+          4,
+          summary.commit ? 'done' : 'error',
+          summary.commit ? `커밋 ${shortId(summary.commit)}` : '커밋 없음'
+        );
+        showIngestError('컴파일이 취소되었습니다.');
+      } else if (errors.length) {
+        const message = errors.join('\n');
+        setStage(2, 'error', errors[0]);
+        setStage(3, 'error', errors[0]);
+        setStage(
+          4,
+          summary.commit ? 'done' : 'error',
+          summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음')
+        );
+        showIngestError(message);
+      } else {
+        setStage(2, 'done', `${batches.length}개 배치 · 원본 ${compiled.length}개`);
+        setStage(3, 'done', `노드 ${summary.added ?? 0} 추가 · ${summary.superseded ?? 0} 대체 · 모순 ${summary.conflicts ?? 0}`);
+        const ok = !response.rate_limited;
+        setStage(4, ok ? 'done' : 'error', summary.commit ? `커밋 ${shortId(summary.commit)}` : (summary.message || '커밋 없음'));
+      }
       renderSummary(summary);
       await Promise.allSettled([loadStatus(), loadMap(state.selectedTopic || null)]);
       if ((summary.conflicts || 0) > 0 || state.tab === 'review') {
@@ -829,6 +894,8 @@
     } catch (error) {
       setStage(2, 'error', error.message);
       showIngestError(error.message);
+    } finally {
+      setCompiling(false);
     }
   }
 
@@ -1306,6 +1373,7 @@
     $('#paste-submit')?.addEventListener('click', submitPaste);
     $('#url-submit')?.addEventListener('click', submitUrl);
     $('#compile-now')?.addEventListener('click', manualCompile);
+    $('#compile-cancel')?.addEventListener('click', cancelCompile);
     $('#revert-button')?.addEventListener('click', revertLastBatch);
 
     // Ask controls.

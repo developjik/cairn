@@ -853,3 +853,95 @@ fn compile_normalizes_real_model_ids_status_and_blank_anchor() {
         normalized_excerpt_hash(&excerpt)
     );
 }
+
+#[test]
+fn failed_batch_does_not_block_later_batches() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|index, req| {
+            if index == 0 {
+                Ok("not json at all".to_owned())
+            } else {
+                patch_for_prompt(req)
+            }
+        }),
+    );
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let record = service
+            .vault_ingest(&IngestInput::Text {
+                name: format!("doc{i}.md"),
+                text: format!("# 문서 {i}\n\n내용 {i}: 예약 정책 조항 {i}\n"),
+            })
+            .expect("ingest");
+        ids.push(record.id);
+    }
+
+    let first = service.vault_compile().expect("first compile");
+    assert_eq!(first.batches.len(), 2);
+    assert_eq!(first.batches[0].status, BatchStatus::Failed);
+    assert_eq!(first.batches[1].status, BatchStatus::Committed);
+    assert_eq!(first.compiled_sources, vec![ids[3].clone()]);
+    assert_eq!(first.remaining_pending, 3);
+
+    let queue = queue_entries(&service);
+    assert_eq!(queue.len(), 3);
+    for entry in &queue {
+        assert_eq!(entry["status"], "failed");
+        assert_eq!(entry["attempts"], 1);
+        assert!(entry["last_error"].as_str().is_some());
+    }
+
+    let status = service.vault_status().expect("status");
+    assert_eq!(status.failed_queue.len(), 3);
+
+    let second = service.vault_compile().expect("second compile");
+    assert_eq!(second.batches.len(), 1);
+    assert_eq!(second.batches[0].status, BatchStatus::Committed);
+    assert_eq!(second.remaining_pending, 0);
+    assert_eq!(service.vault().read_nodes().expect("nodes").len(), 4);
+    assert!(queue_entries(&service).is_empty());
+}
+
+#[test]
+fn failed_source_stops_retrying_after_attempt_cap() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, _req| Ok("not json at all".to_owned())),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "bad.md".to_owned(),
+            text: "# 실패 문서\n\n한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+
+    for _ in 0..3 {
+        let result = service.vault_compile().expect("compile");
+        assert_eq!(result.batches.len(), 1);
+        assert_eq!(result.batches[0].status, BatchStatus::Failed);
+        assert_eq!(result.remaining_pending, 1);
+    }
+    let queue = queue_entries(&service);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["attempts"], 3);
+    assert_eq!(queue[0]["status"], "failed");
+
+    let skipped = service.vault_compile().expect("capped compile");
+    assert!(skipped.batches.is_empty());
+    assert_eq!(skipped.remaining_pending, 1);
+
+    let status = service.vault_status().expect("status");
+    assert_eq!(status.failed_queue.len(), 1);
+    assert_eq!(status.failed_queue[0].attempts, 3);
+    let lint = service.vault_lint().expect("lint");
+    assert!(
+        lint.issues
+            .iter()
+            .any(|issue| issue.contains("failed compile after 3 attempt")),
+        "lint should surface failed queue entries: {:?}",
+        lint.issues
+    );
+}

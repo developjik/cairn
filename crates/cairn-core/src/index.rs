@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const WORD_WEIGHT: f64 = 1.0;
 pub const TRIGRAM_WEIGHT: f64 = 0.7;
@@ -213,10 +214,11 @@ impl SearchIndex {
         let mut reset = !existed;
         let conn = match open_and_validate(&db_path) {
             Ok(conn) => conn,
-            Err(_) if existed => {
+            Err(error) if existed && !is_busy_error(&error) => {
                 reset = true;
                 remove_database_files(&db_path)?;
                 let conn = Connection::open(&db_path)?;
+                configure_connection(&conn)?;
                 initialize_connection(&conn)?;
                 conn
             }
@@ -244,6 +246,7 @@ impl SearchIndex {
         drop(old);
         remove_database_files(&self.db_path)?;
         let conn = Connection::open(&self.db_path)?;
+        configure_connection(&conn)?;
         initialize_connection(&conn)?;
         self.conn = conn;
         self.reset = true;
@@ -261,7 +264,7 @@ impl SearchIndex {
                 self.reset = false;
                 Ok(report)
             }
-            Err(IndexError::Sqlite(_)) => {
+            Err(error) if matches!(&error, IndexError::Sqlite(_)) && !is_busy_error(&error) => {
                 self.recreate()?;
                 let mut report = self.sync_once(vault)?;
                 report.rebuilt = true;
@@ -491,6 +494,7 @@ pub fn search_readonly(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    configure_connection(&conn)?;
     search_connection(&conn, query, limit)
 }
 
@@ -540,8 +544,25 @@ fn remove_database_files(db_path: &Path) -> Result<(), IndexError> {
     Ok(())
 }
 
+fn configure_connection(conn: &Connection) -> Result<(), IndexError> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(())
+}
+
+fn is_busy_error(error: &IndexError) -> bool {
+    matches!(
+        error,
+        IndexError::Sqlite(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn open_and_validate(db_path: &Path) -> Result<Connection, IndexError> {
     let conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
     verify_connection(&conn)?;
     initialize_connection(&conn)?;
     Ok(conn)

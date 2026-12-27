@@ -8,7 +8,7 @@ use cairn_core::domain::{
 };
 use cairn_core::gate::normalized_excerpt_hash;
 use cairn_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
-use cairn_core::pipeline::VaultService;
+use cairn_core::pipeline::{IngestInput, VaultService};
 use cairn_server::server;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tower::ServiceExt;
 
@@ -930,6 +930,14 @@ async fn conflicts_resolve_and_sse_emits_four_stage_events() {
         );
     }
     assert!(events.iter().any(|event| event["type"] == "complete"));
+    assert!(
+        stage_events.iter().any(|event| {
+            event["stage"] == 2
+                && event["status"] == "running"
+                && event["message"].as_str().unwrap_or("").contains("배치")
+        }),
+        "expected per-batch progress event: {events:?}"
+    );
 
     // Conflicts include claim excerpts.
     let conflicts =
@@ -1101,4 +1109,128 @@ fn http_get(port: u16, path: &str) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read response");
     response
+}
+
+struct SlowLlm {
+    started: Arc<AtomicBool>,
+}
+
+impl LlmProvider for SlowLlm {
+    fn id(&self) -> &'static str {
+        "slow"
+    }
+
+    fn probe(&self) -> Result<Vec<String>, LlmError> {
+        Ok(vec!["slow-model".to_owned()])
+    }
+
+    fn complete(
+        &self,
+        _model: &str,
+        _req: LlmRequest,
+        cancel: CancelFlag,
+    ) -> Result<String, LlmError> {
+        self.started.store(true, Ordering::SeqCst);
+        for _ in 0..200 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LlmError::ProcessFailed("cancelled".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(LlmError::Timeout)
+    }
+}
+
+#[tokio::test]
+async fn compile_cancel_keeps_source_pending_and_reads_are_not_blocked() {
+    let temp = TestDir::new();
+    let root = temp.vault_path();
+    Vault::init(&root, "pr07-cancel").expect("init vault");
+    let vault = Vault::open(&root).expect("open vault");
+    let started = Arc::new(AtomicBool::new(false));
+    let service = VaultService::with_provider(
+        vault,
+        Box::new(SlowLlm {
+            started: Arc::clone(&started),
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "slow.md".to_owned(),
+            text: "# 느린 문서\n\n예약 정책 한 줄\n".to_owned(),
+        })
+        .expect("ingest");
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let compile_app = app.clone();
+    let compile_task = tokio::spawn(async move {
+        let response = send(
+            &compile_app,
+            Method::POST,
+            "/api/compile",
+            Some(TOKEN),
+            Some(json_body(json!({"run_id": "run-cancel-test"}))),
+            Some("application/json"),
+        )
+        .await;
+        json_response(response).await
+    });
+
+    for _ in 0..200 {
+        if started.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        started.load(Ordering::SeqCst),
+        "slow provider did not start"
+    );
+
+    let map = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(&app, Method::GET, "/api/map", Some(TOKEN), None, None),
+    )
+    .await
+    .expect("map must not wait for compile");
+    assert_eq!(map.status(), StatusCode::OK);
+
+    let cancel = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/compile/cancel",
+            Some(TOKEN),
+            Some(json_body(json!({"run_id": "run-cancel-test"}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancel.0, StatusCode::OK);
+    assert_eq!(cancel.1["cancelled"], true);
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), compile_task)
+        .await
+        .expect("compile finishes after cancel")
+        .expect("compile task join");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cancelled"], true);
+    assert_eq!(body["batches"][0]["status"], "failed");
+    assert!(
+        body["batches"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("취소")
+    );
+
+    let status =
+        json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
+    assert_eq!(status.0, StatusCode::OK);
+    assert_eq!(status.1["pending_queue"], 1);
+    assert_eq!(
+        status.1["failed_queue"].as_array().expect("failed").len(),
+        0
+    );
 }

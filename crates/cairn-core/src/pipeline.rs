@@ -13,7 +13,7 @@ use crate::git::{self, CommitBatch, GitError};
 use crate::index::{self, IndexError, SearchHit, SearchIndex};
 use crate::llm::{
     CancelFlag, CliKind, CliProvider, FallbackProvider, LlmError, LlmProvider, LlmRequest, Ollama,
-    OpenAiCompatible, PiProvider, extract_json,
+    OpenAiCompatible, PiProvider, extract_json, is_cancelled,
 };
 use crate::map_gen::{self, MapError, approx_tokens, build_maps};
 use crate::registry::Registry;
@@ -27,11 +27,13 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_BATCH_SOURCES: usize = 3;
 const MAX_BATCH_CHARS: usize = 24_000;
+const MAX_COMPILE_ATTEMPTS: u32 = 3;
 const ASK_CANDIDATE_LIMIT: usize = 12;
 const ROUTE_MAP_LIMIT: usize = 3;
 const ROUTE_QUERY_LIMIT: usize = 4;
@@ -336,12 +338,27 @@ pub struct CompileResult {
     pub remaining_pending: usize,
     pub rate_limited: bool,
     pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
+
+#[derive(Clone, Debug)]
+pub struct CompileProgress {
+    pub stage: u8,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub status: &'static str,
+    pub message: String,
+    pub data: Value,
+}
+
+pub type CompileProgressSink = Arc<dyn Fn(CompileProgress) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueStatus {
     Pending,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +527,8 @@ pub struct StatusReport {
     pub open_conflicts: usize,
     pub resolved_conflicts: usize,
     pub pending_queue: usize,
+    #[serde(default)]
+    pub failed_queue: Vec<QueueEntry>,
     pub stale_nodes: Vec<StaleNode>,
     pub git: GitStatus,
     pub llm_adapter: String,
@@ -615,10 +634,10 @@ impl VaultService {
 
     pub fn is_pending(&self, source_id: &SourceId) -> Result<bool, PipelineError> {
         let queue = self.load_queue()?;
-        Ok(queue
-            .entries
-            .iter()
-            .any(|entry| entry.source_id == *source_id && entry.status == QueueStatus::Pending))
+        Ok(queue.entries.iter().any(|entry| {
+            entry.source_id == *source_id
+                && (entry.status == QueueStatus::Pending || entry.attempts < MAX_COMPILE_ATTEMPTS)
+        }))
     }
 
     // ---------------------------------------------------------------------
@@ -765,6 +784,14 @@ impl VaultService {
         &self,
         cancel: CancelFlag,
     ) -> Result<CompileResult, PipelineError> {
+        self.vault_compile_with_progress(cancel, None)
+    }
+
+    pub fn vault_compile_with_progress(
+        &self,
+        cancel: CancelFlag,
+        progress: Option<CompileProgressSink>,
+    ) -> Result<CompileResult, PipelineError> {
         self.ensure_writable()?;
         let _lock = self.vault.lock_writes()?;
         let mut queue = self.load_queue()?;
@@ -787,13 +814,44 @@ impl VaultService {
             extracted.insert(entry.source_id.clone(), text);
         }
 
-        let batches = build_batches(&queue.entries, &extracted);
+        let eligible: Vec<QueueEntry> = queue
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.status == QueueStatus::Pending || entry.attempts < MAX_COMPILE_ATTEMPTS
+            })
+            .cloned()
+            .collect();
+        let batches = build_batches(&eligible, &extracted);
+        let total_batches = batches.len();
+        let emit = |event: CompileProgress| {
+            if let Some(sink) = &progress {
+                sink(event);
+            }
+        };
         let mut outcomes = Vec::new();
         let mut compiled_sources = Vec::new();
         let mut rate_limited = false;
         let mut retry_after_secs = None;
+        let mut cancelled = false;
 
         for (batch_index, batch) in batches.into_iter().enumerate() {
+            if is_cancelled(&cancel) {
+                cancelled = true;
+                emit(CompileProgress {
+                    stage: 2,
+                    key: "ai_patch_generation",
+                    label: "AI 패치 생성",
+                    status: "error",
+                    message: "컴파일이 취소되었습니다.".to_owned(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "cancelled": true,
+                    }),
+                });
+                break;
+            }
             let batch_set: BTreeSet<SourceId> = batch.iter().cloned().collect();
             let records = batch
                 .iter()
@@ -806,6 +864,18 @@ impl VaultService {
             let context_limit = self.vault.config().budgets.compile_context_max_nodes;
             let context = compile_context(&self.vault, &texts, context_limit)?;
             let request = build_compile_request(&records, &texts, &context);
+            emit(CompileProgress {
+                stage: 2,
+                key: "ai_patch_generation",
+                label: "AI 패치 생성",
+                status: "running",
+                message: format!("배치 {}/{} 패치 생성 중", batch_index + 1, total_batches),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
             let call = self
                 .provider
                 .complete(self.model(), request, cancel.clone());
@@ -813,14 +883,50 @@ impl VaultService {
             let raw = match call {
                 Ok(raw) => raw,
                 Err(error) => {
+                    if is_cancelled(&cancel) {
+                        cancelled = true;
+                        let message = "컴파일이 취소되었습니다.".to_owned();
+                        emit(CompileProgress {
+                            stage: 2,
+                            key: "ai_patch_generation",
+                            label: "AI 패치 생성",
+                            status: "error",
+                            message: message.clone(),
+                            data: serde_json::json!({
+                                "batch_index": batch_index,
+                                "total_batches": total_batches,
+                                "cancelled": true,
+                            }),
+                        });
+                        outcomes.push(failed_outcome(
+                            batch_index,
+                            &batch,
+                            BatchStatus::Failed,
+                            message,
+                        ));
+                        break;
+                    }
                     let (status, is_rate_limit, retry) = match &error {
                         LlmError::RateLimited { retry_after_secs } => {
                             (BatchStatus::RateLimited, true, *retry_after_secs)
                         }
                         _ => (BatchStatus::Failed, false, None),
                     };
-                    mark_queue_failure(&mut queue, &batch_set, &error.to_string());
+                    let message = error.to_string();
+                    mark_queue_failure(&mut queue, &batch_set, &message, !is_rate_limit);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(BatchOutcome {
                         batch_index,
                         source_ids: batch.clone(),
@@ -831,13 +937,14 @@ impl VaultService {
                         updated_nodes: Vec::new(),
                         superseded_nodes: Vec::new(),
                         conflicts: Vec::new(),
-                        error: Some(error.to_string()),
+                        error: Some(message),
                     });
                     if is_rate_limit {
                         rate_limited = true;
                         retry_after_secs = retry;
+                        break;
                     }
-                    break;
+                    continue;
                 }
             };
 
@@ -845,15 +952,27 @@ impl VaultService {
                 Ok(value) => value,
                 Err(error) => {
                     let message = error.to_string();
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
             let value = normalize_llm_patch_value(value);
@@ -861,67 +980,167 @@ impl VaultService {
                 Ok(patch) => patch,
                 Err(error) => {
                     let message = format!("invalid VaultPatch JSON: {error}");
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 2,
+                        key: "ai_patch_generation",
+                        label: "AI 패치 생성",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
             let patch_sources: BTreeSet<SourceId> = patch.batch_sources.iter().cloned().collect();
             if patch_sources != batch_set {
                 let message = "VaultPatch batch_sources do not match the compiled batch".to_owned();
-                mark_queue_failure(&mut queue, &batch_set, &message);
+                mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
+                emit(CompileProgress {
+                    stage: 2,
+                    key: "ai_patch_generation",
+                    label: "AI 패치 생성",
+                    status: "error",
+                    message: message.clone(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "source_ids": batch,
+                    }),
+                });
                 outcomes.push(failed_outcome(
                     batch_index,
                     &batch,
                     BatchStatus::Failed,
                     message,
                 ));
-                break;
+                continue;
             }
+            emit(CompileProgress {
+                stage: 2,
+                key: "ai_patch_generation",
+                label: "AI 패치 생성",
+                status: "done",
+                message: format!(
+                    "배치 {}/{} 패치 생성 완료 · 원본 {}개",
+                    batch_index + 1,
+                    total_batches,
+                    batch.len()
+                ),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
 
             // LLMs cannot reliably compute SHA-256 hashes. The anchor itself is
             // still validated against the immutable source; the excerpt hash is
             // recomputed deterministically here before the strict commit gate.
             if let Err(message) = repair_llm_citation_hashes(&self.vault, &mut patch) {
-                mark_queue_failure(&mut queue, &batch_set, &message);
+                mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
+                emit(CompileProgress {
+                    stage: 3,
+                    key: "commit_gate_validation",
+                    label: "커밋 게이트 검증",
+                    status: "error",
+                    message: message.clone(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "source_ids": batch,
+                    }),
+                });
                 outcomes.push(failed_outcome(
                     batch_index,
                     &batch,
                     BatchStatus::Failed,
                     message,
                 ));
-                break;
+                continue;
             }
 
+            emit(CompileProgress {
+                stage: 3,
+                key: "commit_gate_validation",
+                label: "커밋 게이트 검증",
+                status: "running",
+                message: format!("배치 {}/{} 게이트 검증 중", batch_index + 1, total_batches),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "source_ids": batch,
+                }),
+            });
             let report = match gate::validate_and_apply(&self.vault, &patch) {
                 Ok(report) => report,
                 Err(error) => {
                     let message = format!("patch rejected by commit gate: {error}");
-                    mark_queue_failure(&mut queue, &batch_set, &message);
+                    mark_queue_failure(&mut queue, &batch_set, &message, true);
                     self.save_queue(&queue)?;
+                    emit(CompileProgress {
+                        stage: 3,
+                        key: "commit_gate_validation",
+                        label: "커밋 게이트 검증",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                            "source_ids": batch,
+                        }),
+                    });
                     outcomes.push(failed_outcome(
                         batch_index,
                         &batch,
                         BatchStatus::Failed,
                         message,
                     ));
-                    break;
+                    continue;
                 }
             };
+            emit(CompileProgress {
+                stage: 3,
+                key: "commit_gate_validation",
+                label: "커밋 게이트 검증",
+                status: "done",
+                message: format!(
+                    "배치 {}/{} 노드 {}개 생성 · {}개 갱신 · {}개 대체 · 모순 {}건",
+                    batch_index + 1,
+                    total_batches,
+                    report.created_nodes.len(),
+                    report.updated_nodes.len(),
+                    report.superseded_nodes.len(),
+                    report.conflicts.len()
+                ),
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "added": report.created_nodes.len(),
+                    "updated": report.updated_nodes.len(),
+                    "superseded": report.superseded_nodes.len(),
+                    "conflicts": report.conflicts.len(),
+                }),
+            });
 
             index::sync(&self.vault)?;
             let mut node_ids = report.created_nodes.clone();
             node_ids.extend(report.updated_nodes.iter().cloned());
             node_ids.extend(report.superseded_nodes.iter().cloned());
-            let commit_report = git::auto_commit(
+            let commit_report = match git::auto_commit(
                 &self.vault,
                 &CommitBatch {
                     summary: patch.summary.clone(),
@@ -929,7 +1148,44 @@ impl VaultService {
                     node_ids,
                     conflict_ids: report.conflicts.clone(),
                 },
-            )?;
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    let message = error.to_string();
+                    emit(CompileProgress {
+                        stage: 4,
+                        key: "git_commit",
+                        label: "Git 커밋",
+                        status: "error",
+                        message: message.clone(),
+                        data: serde_json::json!({
+                            "batch_index": batch_index,
+                            "total_batches": total_batches,
+                        }),
+                    });
+                    return Err(error.into());
+                }
+            };
+            emit(CompileProgress {
+                stage: 4,
+                key: "git_commit",
+                label: "Git 커밋",
+                status: "done",
+                message: match commit_report.commit.as_deref() {
+                    Some(commit) => format!(
+                        "배치 {}/{} 커밋 {}",
+                        batch_index + 1,
+                        total_batches,
+                        &commit[..commit.len().min(10)]
+                    ),
+                    None => format!("배치 {}/{} 새 커밋 없음", batch_index + 1, total_batches),
+                },
+                data: serde_json::json!({
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                    "commit": commit_report.commit,
+                }),
+            });
 
             queue
                 .entries
@@ -957,6 +1213,7 @@ impl VaultService {
             remaining_pending,
             rate_limited,
             retry_after_secs,
+            cancelled,
         })
     }
 
@@ -1390,6 +1647,12 @@ impl VaultService {
         });
         let conflicts = self.vault_conflicts()?;
         let queue = self.load_queue()?;
+        let failed_queue: Vec<QueueEntry> = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.status == QueueStatus::Failed)
+            .cloned()
+            .collect();
         let git = git_status(self.vault.root());
         Ok(StatusReport {
             vault: self.vault.root().display().to_string(),
@@ -1404,6 +1667,7 @@ impl VaultService {
             open_conflicts: conflicts.open.len(),
             resolved_conflicts: conflicts.resolved.len(),
             pending_queue: queue.entries.len(),
+            failed_queue,
             stale_nodes,
             git,
             llm_adapter: self.provider.id().to_owned(),
@@ -1425,6 +1689,14 @@ impl VaultService {
             issues.push(format!(
                 "{} source(s) are pending compile",
                 status.pending_queue
+            ));
+        }
+        for entry in &status.failed_queue {
+            issues.push(format!(
+                "source {} failed compile after {} attempt(s): {}",
+                entry.source_id,
+                entry.attempts,
+                entry.last_error.as_deref().unwrap_or("unknown error")
             ));
         }
         if status.open_conflicts > 0 {
@@ -1466,11 +1738,21 @@ impl VaultService {
 // queue and compile helpers
 // -------------------------------------------------------------------------
 
-fn mark_queue_failure(queue: &mut QueueFile, batch: &BTreeSet<SourceId>, message: &str) {
+fn mark_queue_failure(
+    queue: &mut QueueFile,
+    batch: &BTreeSet<SourceId>,
+    message: &str,
+    permanent_failure: bool,
+) {
     for entry in &mut queue.entries {
         if batch.contains(&entry.source_id) {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.last_error = Some(message.to_owned());
+            entry.status = if permanent_failure {
+                QueueStatus::Failed
+            } else {
+                QueueStatus::Pending
+            };
         }
     }
 }

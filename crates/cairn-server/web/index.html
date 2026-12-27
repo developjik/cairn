@@ -112,7 +112,10 @@
           <div class="panel pipeline-panel">
             <div class="panel-heading">
               <h3>파이프라인 진행</h3>
-              <span id="run-id-label" class="muted small"></span>
+              <div class="heading-right">
+                <span id="run-id-label" class="muted small"></span>
+                <button id="compile-cancel" class="btn ghost small hidden" data-testid="compile-cancel" type="button">컴파일 취소</button>
+              </div>
             </div>
             <ol class="steps" id="ingest-steps" data-testid="ingest-steps">
               <li class="step" data-stage="1" data-testid="stage-1">
