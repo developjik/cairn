@@ -87,7 +87,7 @@ Vault 하나는 독립된 디렉터리이자 표준 Git 저장소다.
 ├── sources/
 │   └── <sha256-hex>/
 │       ├── raw.<ext>          # 원본 불변 보관 (AI 수정 금지)
-│       ├── extracted.txt      # 텍스트 추출 결과 (PDF/HTML/MD 정규화)
+│       ├── extracted.txt      # 텍스트 추출 결과 (HTML은 태그 제거, 그 외 UTF-8 텍스트는 줄바꿈 정규화)
 │       └── meta.json          # SourceRecord 직렬화
 ├── nodes/
 │   └── <ulid>.md              # YAML frontmatter + 마크다운 본문 (노드당 1파일)
@@ -320,7 +320,7 @@ pub trait LlmProvider: Send + Sync {
 ### 어댑터 우선순위와 안전 경계
 
 1. **Pi RPC 어댑터 (`llm/pi.rs`, 1급 기본)**.
-   - 기존 [src/pi.rs](/Users/developjik/Desktop/cairn/src/pi.rs)의 격리 원칙(`--agent-dir` 앱 전용 프로필, `--no-session`, `--no-tools`, `--no-extensions`, `--no-mcp`, `--no-skills`, `--no-context-files`, `--no-approve`)을 유지한다.
+   - 기존 Pi 어댑터의 격리 원칙(`--agent-dir` 앱 전용 프로필, `--no-session`, `--no-tools`, `--no-extensions`, `--no-mcp`, `--no-skills`, `--no-context-files`, `--no-approve`)을 유지한다.
    - 정확한 버전 문자열 고정(`1.11.0`)을 폐기한다. 대신 `pi --version`이 `>= 1.11.0`인지 확인하고 `get_available_models` RPC 핸드셰이크 성공 여부로 호환성을 판정한다. (이 머신에 `pi 1.12.0` 설치 확인됨.)
    - `pi auth check --provider <id> --json --no-refresh`로 OAuth 로그인 상태를 확인하고, 미로그인 시 터미널 로그인 명령을 UI에 안내한다.
 2. **공식 구독 CLI 어댑터 (`llm/cli.rs`, 1급 기본)**.

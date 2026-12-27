@@ -367,6 +367,7 @@ fn mcp_read_only_filters_tools_and_rejects_writes_and_bad_args() {
     let temp = TestDir::new();
     let vault = temp.vault_path("vault");
     init_vault(&temp, &vault);
+    fs::remove_dir_all(vault.join(".cairn")).expect("remove disposable local state");
     let mut client = McpClient::spawn(
         vault.to_str().expect("utf8 vault"),
         &["--read-only"],
@@ -442,6 +443,17 @@ fn mcp_read_only_filters_tools_and_rejects_writes_and_bad_args() {
     assert_eq!(missing_anchor["error"]["code"], -32602);
     let empty_text = client.call_tool("kb_ask", json!({"question": "  "}));
     assert_eq!(empty_text["error"]["code"], -32602);
+
+    let search = client.call_tool("kb_search", json!({"query": "예약"}));
+    let search_json = tool_json(&search);
+    assert!(search_json["hits"].is_array());
+    let ask = client.call_tool("kb_ask", json!({"question": "예약"}));
+    let ask_json = tool_json(&ask);
+    assert!(ask_json["answer_markdown"].as_str().is_some());
+    assert!(
+        !vault.join(".cairn").exists(),
+        "read-only MCP calls must not write index or run state into the vault"
+    );
 
     let output = client.finish();
     assert!(output.status.success());

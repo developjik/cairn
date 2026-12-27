@@ -507,6 +507,7 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             } => {
                 let service = open_service(cli.vault)?;
                 let root = service.vault().root().to_path_buf();
+                let watch_dir = dir.clone().unwrap_or_else(|| root.join("inbox"));
                 let cancel = cairn_core::llm::CancelFlag::default();
                 install_sigint_handler(cancel.clone())?;
                 let options = cairn_core::agent::WatchOptions {
@@ -520,7 +521,7 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                 if !json_mode {
                     eprintln!(
                         "watching {} with interval={}ms debounce={}ms (Ctrl-C to stop)",
-                        root.display(),
+                        watch_dir.display(),
                         interval_ms,
                         debounce_ms
                     );

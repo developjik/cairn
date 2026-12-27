@@ -8,7 +8,7 @@ use cairn_core::domain::{
 };
 use cairn_core::gate::normalized_excerpt_hash;
 use cairn_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
-use cairn_core::pipeline::{IngestInput, VaultService, vault_ask_multi};
+use cairn_core::pipeline::{IngestInput, VaultService, vault_ask_multi, vault_search_readonly};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -360,7 +360,54 @@ fn watcher_debounces_three_files_into_single_batch_compile() {
         .expect("read watch dir")
         .filter_map(|entry| entry.ok())
         .collect();
-    assert!(leftovers.is_empty(), "ingested watched files are removed");
+    assert_eq!(
+        leftovers.len(),
+        3,
+        "external watched files must be preserved after ingest"
+    );
+}
+
+#[test]
+fn watcher_consumes_files_dropped_into_default_inbox() {
+    let temp = TestDir::new();
+    let vault_root = temp.vault_path();
+    let provider = MockLlm::new(full_responder);
+    let vault = Vault::init(&vault_root, "agent-inbox-vault").expect("init vault");
+    let service = VaultService::with_provider(vault, Box::new(provider));
+    let inbox = vault_root.join("inbox");
+    let options = WatchOptions {
+        watch_dir: None,
+        interval_ms: 20,
+        debounce_ms: 80,
+        backoff_base_ms: 20,
+        backoff_max_ms: 100,
+        health_interval_ms: 10_000,
+    };
+    let cancel = CancelFlag::default();
+    let cancel_thread = cancel.clone();
+    let handle = thread::spawn(move || run_agent(&service, &options, cancel_thread));
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            vault_root.join(".cairn").join("agent.lock").is_file()
+        }),
+        "agent lock should be acquired"
+    );
+    let doc = inbox.join("inbox-doc.md");
+    fs::write(&doc, "# 수신 문서\n\n기본 inbox에 넣은 예약 정책입니다.\n")
+        .expect("write inbox doc");
+
+    assert!(
+        wait_until(Duration::from_secs(4), || count_nodes(&vault_root) == 1),
+        "inbox file should be ingested and compiled"
+    );
+    cancel.store(true, Ordering::Relaxed);
+    let report = handle.join().expect("join agent").expect("agent ok");
+    assert_eq!(report.sources_ingested, 1);
+    assert!(
+        !doc.exists(),
+        "default inbox files are consumed after ingest"
+    );
 }
 
 #[test]
@@ -576,6 +623,44 @@ fn gardener_waits_with_backoff_on_rate_limit_without_crashing() {
         "first compile is rate limited, second succeeds"
     );
     assert!(!vault_root.join(".cairn").join("agent.lock").exists());
+}
+
+#[test]
+fn readonly_search_ignores_stale_index_entries_without_writing() {
+    let temp = TestDir::new();
+    let vault_root = temp.vault_path();
+    let provider = MockLlm::new(full_responder);
+    let vault = Vault::init(&vault_root, "readonly-search-vault").expect("init vault");
+    let service = VaultService::with_provider(vault, Box::new(provider));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 예약 정책\n\n재고가 부족하면 부분 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+
+    let node_files: Vec<PathBuf> = fs::read_dir(vault_root.join("nodes"))
+        .expect("read nodes dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("md"))
+        .collect();
+    assert_eq!(node_files.len(), 1);
+    fs::remove_file(&node_files[0]).expect("remove node while index keeps it");
+
+    let index_path = vault_root.join(".cairn").join("index.sqlite");
+    let before = fs::read(&index_path).expect("read index bytes");
+    let hits = vault_search_readonly(service.vault(), "예약", 10).expect("readonly search");
+    assert!(
+        hits.is_empty(),
+        "stale index hit must not be returned: {hits:?}"
+    );
+    assert_eq!(
+        before,
+        fs::read(&index_path).expect("read index bytes after"),
+        "readonly search must not modify the index"
+    );
 }
 
 #[test]

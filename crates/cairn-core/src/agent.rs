@@ -279,6 +279,13 @@ fn resolve_watch_dir(service: &VaultService, options: &WatchOptions) -> PathBuf 
         .unwrap_or_else(|| service.vault().root().join("inbox"))
 }
 
+fn same_directory(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     modified: Option<SystemTime>,
@@ -332,6 +339,8 @@ pub fn run_agent(
     let lock = AgentLock::acquire(service.vault().root())?;
     let watch_dir = resolve_watch_dir(service, options);
     fs::create_dir_all(&watch_dir).map_err(|error| io_error(&watch_dir, error))?;
+    let inbox_dir = service.vault().root().join("inbox");
+    let consume_ingested = same_directory(&watch_dir, &inbox_dir);
 
     let interval = Duration::from_millis(options.interval_ms.max(1));
     let debounce = Duration::from_millis(options.debounce_ms);
@@ -377,17 +386,19 @@ pub fn run_agent(
                     Ok(_record) => {
                         report.sources_ingested += 1;
                         any_ingested = true;
-                        match fs::remove_file(&path) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => {
-                                report.errors.push(format!(
-                                    "failed to remove ingested file {}: {error}",
-                                    path.display()
-                                ));
+                        if consume_ingested {
+                            match fs::remove_file(&path) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                                Err(error) => {
+                                    report.errors.push(format!(
+                                        "failed to remove ingested file {}: {error}",
+                                        path.display()
+                                    ));
+                                }
                             }
+                            observed.remove(&path);
                         }
-                        observed.remove(&path);
                     }
                     Err(error) => {
                         report

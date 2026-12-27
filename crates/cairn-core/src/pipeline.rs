@@ -2652,6 +2652,15 @@ fn readonly_question_search(
     Ok((hits, queries))
 }
 
+/// Deterministic search that never writes `.cairn/index.sqlite`.
+pub fn vault_search_readonly(
+    vault: &Vault,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    readonly_search(vault, query, limit)
+}
+
 fn readonly_search(
     vault: &Vault,
     query: &str,
@@ -2676,52 +2685,72 @@ fn readonly_search(
     }
     let needle_full = trimmed.to_lowercase();
     let mut hits: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+    let nodes = vault.read_nodes()?;
+    let visible = |node: &KnowledgeNode| {
+        !matches!(
+            node.status,
+            NodeStatus::Superseded { .. } | NodeStatus::Archived
+        )
+    };
 
     let db_path = index::index_db_path(vault.root());
     if db_path.is_file()
         && let Ok(index_hits) = readonly_index_search(&db_path, &tokens, &needle_full)
     {
         for hit in index_hits {
-            hits.insert(hit.node_id.clone(), hit);
-        }
-    }
-    if hits.is_empty() {
-        let nodes = vault.read_nodes()?;
-        for node in nodes.values() {
-            if matches!(
-                node.status,
-                NodeStatus::Superseded { .. } | NodeStatus::Archived
-            ) {
-                continue;
-            }
-            let topics = node
-                .topics
-                .iter()
-                .map(|topic| topic.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let haystack = format!(
-                "{} {} {} {} {}",
-                node.title,
-                node.summary,
-                node.body,
-                topics,
-                node.entities.join(" ")
-            )
-            .to_lowercase();
-            let score = score_text(&haystack, &tokens, &needle_full);
-            if score > 0.0 {
+            if let Some(node) = nodes.get(&hit.node_id)
+                && visible(node)
+            {
                 hits.insert(
-                    node.id.clone(),
+                    hit.node_id.clone(),
                     SearchHit {
-                        node_id: node.id.clone(),
+                        node_id: hit.node_id,
                         title: node.title.clone(),
                         summary: node.summary.clone(),
-                        score,
+                        score: hit.score,
                         expanded: false,
                     },
                 );
             }
+        }
+    }
+    for node in nodes.values() {
+        if !visible(node) {
+            continue;
+        }
+        let topics = node
+            .topics
+            .iter()
+            .map(|topic| topic.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {} {}",
+            node.title,
+            node.summary,
+            node.body,
+            topics,
+            node.entities.join(" ")
+        )
+        .to_lowercase();
+        let score = score_text(&haystack, &tokens, &needle_full);
+        if score <= 0.0 {
+            continue;
+        }
+        let replace = hits
+            .get(&node.id)
+            .is_none_or(|existing| score > existing.score);
+        if replace {
+            hits.insert(
+                node.id.clone(),
+                SearchHit {
+                    node_id: node.id.clone(),
+                    title: node.title.clone(),
+                    summary: node.summary.clone(),
+                    score,
+                    expanded: false,
+                },
+            );
         }
     }
 
@@ -2977,9 +3006,37 @@ fn url_file_name(url: &str, content_type: &str) -> String {
     };
     if segment.is_empty() {
         format!("download.{fallback_ext}")
+    } else if content_type.contains("html") {
+        let lower = segment.to_ascii_lowercase();
+        if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") {
+            segment
+        } else {
+            format!("{segment}.html")
+        }
     } else if segment.contains('.') {
         segment
     } else {
         format!("{segment}.{fallback_ext}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_file_name;
+
+    #[test]
+    fn url_file_name_treats_html_content_type_as_html() {
+        assert_eq!(
+            url_file_name("https://example.com/index.php", "text/html; charset=utf-8"),
+            "index.php.html"
+        );
+        assert_eq!(
+            url_file_name("https://example.com/page.html", "text/html"),
+            "page.html"
+        );
+        assert_eq!(
+            url_file_name("https://example.com/data", "application/json"),
+            "data.json"
+        );
     }
 }

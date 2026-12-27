@@ -4,7 +4,10 @@
 //! read-only mode only `kb_map`, `kb_search`, `kb_ask`, and `kb_source_slice`
 //! are listed; write tools are rejected, and `kb_conflicts` may only list.
 
-use cairn_core::pipeline::{ConflictResolutionChoice, IngestInput, PipelineError, VaultService};
+use cairn_core::pipeline::{
+    ConflictResolutionChoice, IngestInput, PipelineError, VaultService, vault_ask_multi,
+    vault_search_readonly,
+};
 use cairn_core::registry::Registry;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -316,19 +319,24 @@ impl McpServer {
             "kb_search" => {
                 let query = required_string(args, "query")?;
                 let limit = optional_limit(args)?;
-                Ok(self
-                    .service
-                    .vault_search(query, limit)
+                let result = if self.read_only {
+                    vault_search_readonly(self.service.vault(), query, limit)
+                } else {
+                    self.service.vault_search(query, limit)
+                };
+                Ok(result
                     .map_err(error_text)
                     .map(|hits| json!({"query": query, "hits": hits})))
             }
             "kb_ask" => {
                 let question = required_string(args, "question")?;
-                Ok(self
-                    .service
-                    .vault_ask(question)
-                    .map_err(error_text)
-                    .and_then(to_value))
+                let result = if self.read_only {
+                    let vault_id = self.service.vault().config().vault_id.clone();
+                    vault_ask_multi(question, &[(vault_id, &self.service)])
+                } else {
+                    self.service.vault_ask(question)
+                };
+                Ok(result.map_err(error_text).and_then(to_value))
             }
             "kb_source_slice" => {
                 let source_id = required_string(args, "source_id")?;

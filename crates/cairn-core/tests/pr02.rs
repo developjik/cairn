@@ -550,6 +550,30 @@ fn bench_gate_and_map_1000_nodes() {
 }
 
 #[test]
+fn ingest_html_extracts_readable_text_and_preserves_raw() {
+    let (_directory, vault) = test_vault();
+    let html = "\u{feff}<!doctype html><html><head><title>예약 안내</title><style>.x{color:red}</style><script>alert('x')</script></head><body><h1>재고 정책</h1><p>가용 재고가 &lt; 10이면 &amp; 부분 예약한다.</p><ul><li>첫째</li><li>둘째</li></ul></body></html>";
+    let record = vault
+        .ingest_source("policy.html", html.as_bytes(), 1)
+        .expect("ingest html");
+    assert_eq!(record.extension, "html");
+    let extracted = vault
+        .read_source_extracted(&record.id)
+        .expect("read extracted html");
+    assert!(extracted.contains("재고 정책"), "extracted={extracted}");
+    assert!(
+        extracted.contains("가용 재고가 < 10이면 & 부분 예약한다."),
+        "extracted={extracted}"
+    );
+    assert!(extracted.contains("첫째") && extracted.contains("둘째"));
+    assert!(!extracted.contains("<h1>"));
+    assert!(!extracted.contains("alert"));
+    assert!(!extracted.contains("color:red"));
+    let raw = fs::read(vault.source_dir(&record.id).join("raw.html")).expect("raw html");
+    assert_eq!(raw, html.as_bytes());
+}
+
+#[test]
 fn generated_maps_are_deterministic() {
     let (_directory, vault) = test_vault();
     let source_id = ingest_fixture(&vault);
