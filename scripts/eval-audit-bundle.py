@@ -13,6 +13,8 @@ import csv
 import json
 import random
 import re
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 BADGE_RE = re.compile(r"\[(\d+):([0-9A-HJKMNP-TV-Z]{26})\]")
@@ -229,14 +231,26 @@ def main():
     config_text = (vault / "vault.toml").read_text(encoding="utf-8", errors="replace") if (vault / "vault.toml").is_file() else ""
     model = re.search(r"^\s*model\s*=\s*\"([^\"]*)\"", config_text, re.M)
     adapter = re.search(r"^\s*primary_adapter\s*=\s*\"([^\"]*)\"", config_text, re.M)
+    vault_commit = None
+    try:
+        vault_commit = subprocess.check_output(
+            ["git", "-C", str(vault), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        pass
     manifest = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "vault": str(vault),
+        "vault_git_commit": vault_commit,
         "seed": args.seed,
         "node_files": len(nodes),
         "nodes_sampled": sampled,
         "node_claim_rows": len(nrows),
         "answer_claim_rows": len(arows),
         "answer_files": len(list(Path(args.answers_dir).glob("*.json"))) if args.answers_dir else 0,
+        "gaps_rows": len(grows),
         "primary_adapter": adapter.group(1) if adapter else None,
         "model": model.group(1) if model else None,
     }
