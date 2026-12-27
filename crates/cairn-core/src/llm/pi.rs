@@ -252,11 +252,6 @@ impl LlmProvider for PiProvider {
         if req.timeout.is_zero() {
             return Err(LlmError::Timeout);
         }
-        if model.trim().is_empty() {
-            return Err(LlmError::ProcessFailed(
-                "pi model id is required".to_owned(),
-            ));
-        }
         let deadline = Instant::now() + req.timeout;
         let _version = self.check_version(&cancel)?;
         self.check_auth(&cancel)?;
@@ -268,7 +263,38 @@ impl LlmProvider for PiProvider {
             (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt.as_str());
         let mut rpc = Rpc::launch(self, system_prompt, remaining, cancel.clone())?;
         rpc.call(json!({"type": "set_auto_retry", "enabled": false}))?;
-        rpc.call(json!({"type": "set_model", "provider": self.provider, "modelId": model}))?;
+        let initial = rpc.call(json!({"type": "get_state"}))?;
+        let resolved_model = if !model.trim().is_empty() {
+            model.trim().to_owned()
+        } else {
+            let current = &initial["model"];
+            let current_ok = current["provider"]
+                .as_str()
+                .is_none_or(|provider| provider == self.provider);
+            match current["id"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+            {
+                Some(id) if current_ok => id.trim().to_owned(),
+                _ => {
+                    let data = rpc.call(json!({"type": "get_available_models"}))?;
+                    collect_models(&data, &self.provider)
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            LlmError::ProcessFailed(format!(
+                                "pi provider {} exposes no models; set [llm].model in vault.toml",
+                                self.provider
+                            ))
+                        })?
+                }
+            }
+        };
+        rpc.call(json!({
+            "type": "set_model",
+            "provider": self.provider,
+            "modelId": resolved_model,
+        }))?;
         let state = rpc.call(json!({"type": "get_state"}))?;
         if state["messageCount"] != 0 {
             return Err(LlmError::ProcessFailed(
@@ -284,10 +310,10 @@ impl LlmProvider for PiProvider {
             )));
         }
         if let Some(model_id) = state["model"]["id"].as_str()
-            && model_id != model
+            && model_id != resolved_model
         {
             return Err(LlmError::ProcessFailed(format!(
-                "pi active model is {model_id}, expected {model}"
+                "pi active model is {model_id}, expected {resolved_model}"
             )));
         }
 
@@ -336,7 +362,7 @@ impl LlmProvider for PiProvider {
                         )));
                     }
                     if let Some(model_id) = message["model"].as_str()
-                        && model_id != model
+                        && model_id != resolved_model
                     {
                         return Err(LlmError::ProcessFailed(format!(
                             "pi answered with unexpected model {model_id}"

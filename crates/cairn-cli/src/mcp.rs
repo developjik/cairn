@@ -4,10 +4,8 @@
 //! read-only mode only `kb_map`, `kb_search`, `kb_ask`, and `kb_source_slice`
 //! are listed; write tools are rejected, and `kb_conflicts` may only list.
 
-use cairn_core::pipeline::{
-    ConflictResolutionChoice, IngestInput, PipelineError, VaultService, vault_ask_multi,
-    vault_search_readonly,
-};
+use crate::client::{Daemon, IngestSource};
+use cairn_core::pipeline::{ConflictResolutionChoice, PipelineError};
 use cairn_core::registry::Registry;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -36,8 +34,8 @@ const INVALID_PARAMS: i64 = -32602;
 /// Resolve `--vault <id-or-dir>`, open the Vault, and serve MCP over stdio.
 pub fn run(vault_arg: Option<PathBuf>, force_read_only: bool) -> Result<(), PipelineError> {
     let (path, read_only) = resolve_vault(vault_arg.as_deref(), force_read_only)?;
-    let service = VaultService::open(&path)?;
-    let mut server = McpServer::new(service, read_only);
+    let daemon = Daemon::start(&path, false)?;
+    let mut server = McpServer::new(daemon, read_only);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = BufReader::new(stdin.lock());
@@ -130,13 +128,13 @@ struct InputMessage {
 }
 
 pub struct McpServer {
-    service: VaultService,
+    daemon: Daemon,
     read_only: bool,
 }
 
 impl McpServer {
-    pub fn new(service: VaultService, read_only: bool) -> Self {
-        Self { service, read_only }
+    pub fn new(daemon: Daemon, read_only: bool) -> Self {
+        Self { daemon, read_only }
     }
 
     pub fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, writer: &mut W) -> io::Result<()> {
@@ -269,8 +267,8 @@ impl McpServer {
                     return Err("`topic` must not be empty".to_owned());
                 }
                 Ok(self
-                    .service
-                    .vault_map(topic)
+                    .daemon
+                    .map(topic)
                     .map_err(error_text)
                     .and_then(to_value))
             }
@@ -288,62 +286,60 @@ impl McpServer {
                         "kb_ingest requires exactly one of `file`, `url`, or `text`".to_owned()
                     );
                 }
+                let text = text.unwrap_or_default();
                 let input = if let Some(file) = file {
                     if file.trim().is_empty() {
                         return Err("`file` must not be empty".to_owned());
                     }
-                    IngestInput::File(PathBuf::from(file))
+                    IngestSource::File(file.to_owned())
                 } else if let Some(url) = url {
                     if !(url.starts_with("http://") || url.starts_with("https://")) {
                         return Err("`url` must start with http:// or https://".to_owned());
                     }
-                    IngestInput::Url(url.to_owned())
+                    IngestSource::Url(url.to_owned())
                 } else {
-                    let text = text.unwrap_or_default();
                     let name = name
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .unwrap_or("stdin.txt");
-                    IngestInput::Text {
+                    IngestSource::Text {
                         name: name.to_owned(),
                         text: text.to_owned(),
                     }
                 };
-                Ok(run_ingest(&self.service, &input))
+                let response = match self.daemon.ingest(input) {
+                    Ok(response) => response,
+                    Err(error) => return Ok(Err(error_text(error))),
+                };
+                let Some(source) = response.source else {
+                    return Ok(Err("ingest response did not include a source".to_owned()));
+                };
+                Ok(Ok(json!({"source": source, "queued": response.queued})))
             }
-            "kb_compile" => Ok(self
-                .service
-                .vault_compile()
-                .map_err(error_text)
-                .and_then(to_value)),
+            "kb_compile" => Ok(self.daemon.compile().map_err(error_text).and_then(to_value)),
             "kb_search" => {
                 let query = required_string(args, "query")?;
                 let limit = optional_limit(args)?;
-                let result = if self.read_only {
-                    vault_search_readonly(self.service.vault(), query, limit)
-                } else {
-                    self.service.vault_search(query, limit)
-                };
-                Ok(result
+                Ok(self
+                    .daemon
+                    .search(query, limit, self.read_only)
                     .map_err(error_text)
-                    .map(|hits| json!({"query": query, "hits": hits})))
+                    .and_then(to_value))
             }
             "kb_ask" => {
                 let question = required_string(args, "question")?;
-                let result = if self.read_only {
-                    let vault_id = self.service.vault().config().vault_id.clone();
-                    vault_ask_multi(question, &[(vault_id, &self.service)])
-                } else {
-                    self.service.vault_ask(question)
-                };
-                Ok(result.map_err(error_text).and_then(to_value))
+                Ok(self
+                    .daemon
+                    .ask(question, &[], self.read_only)
+                    .map_err(error_text)
+                    .and_then(to_value))
             }
             "kb_source_slice" => {
                 let source_id = required_string(args, "source_id")?;
                 let anchor = required_string(args, "anchor")?;
                 Ok(self
-                    .service
-                    .vault_source_slice(source_id, anchor)
+                    .daemon
+                    .source_slice(source_id, anchor)
                     .map_err(error_text)
                     .and_then(to_value))
             }
@@ -351,8 +347,8 @@ impl McpServer {
                 let action = optional_string(args, "action")?.unwrap_or("list");
                 match action {
                     "list" => Ok(self
-                        .service
-                        .vault_conflicts()
+                        .daemon
+                        .conflicts()
                         .map_err(error_text)
                         .and_then(to_value)),
                     "resolve" => {
@@ -364,16 +360,12 @@ impl McpServer {
                         }
                         let conflict_id = required_string(args, "conflict_id")?;
                         let choice_text = required_string(args, "choice")?;
-                        let choice = ConflictResolutionChoice::parse(choice_text)
+                        ConflictResolutionChoice::parse(choice_text)
                             .map_err(|error| error.to_string())?;
                         let condition = optional_string(args, "condition")?;
                         Ok(self
-                            .service
-                            .resolve_conflict_with_condition(
-                                conflict_id,
-                                choice,
-                                condition.map(str::to_owned),
-                            )
+                            .daemon
+                            .resolve_conflict(conflict_id, choice_text, condition)
                             .map_err(error_text)
                             .and_then(to_value))
                     }
@@ -382,11 +374,7 @@ impl McpServer {
                     )),
                 }
             }
-            "kb_sync" => Ok(self
-                .service
-                .vault_sync()
-                .map_err(error_text)
-                .and_then(to_value)),
+            "kb_sync" => Ok(self.daemon.sync().map_err(error_text).and_then(to_value)),
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -499,12 +487,6 @@ fn all_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {}}
         }),
     ]
-}
-
-fn run_ingest(service: &VaultService, input: &IngestInput) -> Result<Value, String> {
-    let record = service.vault_ingest(input).map_err(error_text)?;
-    let queued = service.is_pending(&record.id).map_err(error_text)?;
-    Ok(json!({"source": record, "queued": queued}))
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, String> {

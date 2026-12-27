@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ impl TestDir {
             .as_nanos();
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cairn-app-pr06-{}-{nanos}-{sequence}",
+            "cairn-cli-pr06-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create temp dir");
@@ -34,6 +36,7 @@ impl Drop for TestDir {
 }
 
 fn cairn(args: &[&str], path_env: Option<&str>) -> Output {
+    common::ensure_cairnd();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cairn"));
     command.args(args);
     if let Some(path_env) = path_env {
@@ -351,4 +354,19 @@ fn cli_compile_search_ask_and_source_with_stub_llm() {
     ));
     assert_eq!(lint["status"]["node_count"], 2);
     assert_eq!(lint["status"]["pending_queue"], 0);
+}
+
+#[test]
+fn cli_no_longer_contains_the_ui_server_subcommand() {
+    let output = cairn(&["ui", "--no-open"], None);
+    assert!(
+        !output.status.success(),
+        "cairn CLI must not expose the removed UI server subcommand"
+    );
+    let help = cairn(&["--help"], None);
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_text.contains("\n  ui "),
+        "help still lists ui: {help_text}"
+    );
 }

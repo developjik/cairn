@@ -5,7 +5,7 @@
 ## 1. 시스템 목표와 비목표
 
 ### 목표
-- 별도 데이터베이스 설치나 임베딩 파이프라인 없이 Rust 단일 바이너리(`cairn`)로 실행한다.
+- 별도 데이터베이스 설치나 임베딩 파이프라인 없이 Rust 바이너리 두 개(`cairn` CLI, `cairnd` UI 서버)로 실행한다.
 - 지식 저장소(Vault)를 앱 바이너리와 분리해 로컬 폴더, 개인 Git 저장소, 외부 프로젝트 Git 저장소 어디서나 동일 포맷으로 관리한다.
 - 구독 요금제(Pi RPC, 공식 구독 CLI)를 1급 기본 AI 연결로 지원하고, 표준 API와 로컬 Ollama를 보조 어댑터로 분리한다.
 - 사람이 개별 노트를 읽지 않아도 환각, 출처 유실, 조용한 덮어쓰기를 막는 결정적 커밋 게이트를 강제한다.
@@ -37,7 +37,7 @@
 
 ## 3. Cargo 워크스페이스와 모듈 경계
 
-크레이트는 `cairn-core`와 `cairn-app` 두 개로 제한한다.
+크레이트는 `cairn-core`, `cairn-cli`, `cairn-server` 세 개로 나눈다. CLI와 UI 서버는 별도 바이너리이며 `cairn-core`만 공유한다. 같은 저장소를 나누지 않고 한 워크스페이스에 두어 도메인 변경과 API 계약을 한 커밋에서 검증한다.
 
 ```text
 cairn/
@@ -59,21 +59,30 @@ cairn/
 │   │           ├── pi.rs       # Pi RPC 어댑터 (최소 버전 + 핸드셰이크)
 │   │           ├── cli.rs      # 공식 구독 CLI 어댑터 (claude, codex, gemini)
 │   │           └── http.rs     # 보조 어댑터 (OpenAI 호환 API, Ollama)
-│   └── cairn-app/                 # 단일 바이너리 `cairn`
+│   ├── cairn-cli/                 # 바이너리 `cairn`: CLI, MCP, agent
+│   │   ├── src/
+│   │   │   ├── main.rs         # CLI 파서 (init, add, compile, ask, status, lint, sync, mcp, agent)
+│   │   │   └── mcp.rs          # stdio JSON-RPC 2.0 MCP 서버
+│   │   └── tests/              # CLI와 MCP 종단 테스트
+│   └── cairn-server/              # 바이너리 `cairnd`: 로컬 UI 서버
 │       ├── src/
-│       │   ├── main.rs         # CLI 파서 (ui, init, add, ask, status, lint, sync, mcp)
-│       │   ├── server.rs       # 127.0.0.1 HTTP/SSE API + 내장 정적 UI 서빙
-│       │   └── mcp.rs          # stdio JSON-RPC 2.0 MCP 서버
-│       └── web/                # 빌드 시 바이너리에 포함되는 정적 UI 자산
+│       │   ├── main.rs         # 서버 실행 옵션 (--vault, --port, --no-open, --init-only)
+│       │   ├── lib.rs          # 서버 라이브러리 노출
+│       │   └── server.rs       # 127.0.0.1 HTTP/SSE API + 내장 정적 UI 서빙
+│       ├── tests/              # HTTP/SSE 서버 종단 테스트
+│       └── web/                # 빌드 시 서버 바이너리에 포함되는 정적 UI 자산
 └── docs/
     ├── architecture.md
     └── plan.md
 ```
 
-경계 규칙은 아래 세 가지를 따른다.
+경계 규칙은 아래 여섯 가지를 따른다.
 1. `cairn-core`는 웹 프레임워크(`axum`), 터미널 UI, MCP 전송 계층에 의존하지 않는다.
-2. CLI, MCP 서버, HTTP 서버는 모두 `cairn-core::pipeline::VaultService`의 동일한 8개 공개 메서드만 호출한다.
-3. 외부 데이터(파일, JSON, LLM 응답, HTTP 본문, CLI 인자)는 경계에서 도메인 타입으로 파싱하고, 내부 함수는 검증된 도메인 타입만 받는다.
+2. `cairn-cli`는 웹 서버와 정적 UI 자산에 의존하지 않는다. `cairn-server`는 CLI 파서와 MCP 전송 계층에 의존하지 않는다.
+3. Vault를 직접 여는 프로세스는 `cairn-server`(`cairnd`) 하나다. `cairn` CLI, `cairn mcp`, `cairn agent watch`는 짧거나 긴 수명의 `cairnd` 자식 프로세스를 시작하고 로컬 HTTP API로만 작업한다. UI도 같은 HTTP API를 호출한다.
+4. `cairnd`가 `cairn-core::pipeline::VaultService`의 공개 메서드를 호출한다. CLI와 MCP는 같은 연산을 HTTP 응답 타입으로 받는다.
+5. 같은 Vault를 여러 `cairnd` 프로세스나 UI 서버가 동시에 열 수 있으므로 변경 연산은 `.cairn/vault.lock` 파일 잠금으로 직렬화한다. 읽기 연산은 잠금 없이 동작한다.
+6. 외부 데이터(파일, JSON, LLM 응답, HTTP 본문, CLI 인자)는 경계에서 도메인 타입으로 파싱하고, 내부 함수는 검증된 도메인 타입만 받는다.
 
 ## 4. Vault 저장소 레이아웃과 파일 형식
 
@@ -99,6 +108,7 @@ Vault 하나는 독립된 디렉터리이자 표준 Git 저장소다.
 └── .cairn/                       # .gitignore 대상, 로컬 전용 폐기 가능 상태
     ├── index.sqlite           # SQLite FTS5 + 그래프 + 파일 해시 캐시
     ├── queue.json             # 미완료 컴파일 대기열 (한도 초과·중단 복구용)
+    ├── vault.lock             # 프로세스 간 쓰기 직렬화용 파일 잠금 (OS advisory lock)
     └── runs/
         └── <run-id>.json      # 실행 로그와 감사 추적
 ```
@@ -348,6 +358,8 @@ pub trait LlmProvider: Send + Sync {
   5. 로컬 `.cairn/index.sqlite`를 증분 갱신한 뒤 `git push`를 실행한다.
 - **멀티 Vault 등록**. 사용자 설정 파일(`~/.config/cairn/registry.toml` 또는 macOS `~/Library/Application Support/Cairn/registry.toml`)에 여러 Vault 경로와 읽기·쓰기 권한을 등록한다.
 
+되돌리기는 마지막 미되돌림 컴파일 배치만 취소하고 `sources/` 원본 트리는 보존한다. 되돌린 대상은 커밋 트레일러 `Cairn-Revert-Of: <commit>`으로 기록해 같은 배치를 두 번 되돌리지 않는다.
+
 ## 9. 통합 도구 계약 (CLI, MCP, 로컬 HTTP/SSE)
 
 세 진입점은 모두 `cairn-core`의 8개 연산을 그대로 노출한다.
@@ -363,13 +375,15 @@ pub trait LlmProvider: Send + Sync {
 | 모순 관리 | `cairn conflicts [resolve]` | `kb_conflicts` | `GET /api/conflicts`, `POST /api/conflicts/:id/resolve` |
 | 저장소 동기화 | `cairn sync` | `kb_sync` | `POST /api/sync` |
 
-보안 경계는 아래 두 가지를 고정한다.
-- HTTP 서버는 `127.0.0.1` 루프백에만 바인딩하고 실행 시 생성한 세션 토큰(`X-Cairn-Token`)으로 로컬 브라우저 외 무단 요청을 차단한다.
+보안 경계는 아래 규칙을 고정한다.
+- HTTP 서버는 `127.0.0.1` 루프백에만 바인딩하고 실행 시 생성한 세션 토큰(`X-Cairn-Token`)으로 로컬 브라우저 외 무단 요청을 차단한다. 모든 응답에 CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` 헤더를 붙인다.
+- HTTP 원본 수집은 텍스트, 멀티파트 업로드, 공개 `http(s)` URL만 허용한다. 임의 로컬 경로 수집 API는 두지 않으며, URL 수집은 루프백·사설망·링크 로컬·문서/브로드캐스트 주소를 해석 단계와 리다이렉트마다 차단한다. CLI는 로컬 파일을 직접 읽어 텍스트로 전송한다.
+- 레지스트리에 `read_only`로 등록된 Vault는 MCP 도구뿐 아니라 `VaultService`의 모든 변경 연산과 정원사 루프에서도 거부한다.
 - `cairn mcp`는 stdio 전송을 쓰며, 읽기 전용 플래그(`--read-only`)를 켜면 `kb_map`, `kb_search`, `kb_ask`, `kb_source_slice`만 노출한다.
 
 ## 10. 시각 UI 설계 (4개 관제 화면)
 
-`cairn ui` 또는 인자 없는 `cairn` 실행 시 로컬 HTTP 서버를 띄우고 기본 브라우저로 UI를 연다. 정적 자산(`crates/cairn-app/web/`)은 외부 CDN 없이 빌드 시 바이너리에 임베드한다.
+`cairnd` 또는 `Cairn.app` 실행 시 로컬 HTTP 서버를 띄우고 기본 브라우저로 UI를 연다. `cairn` CLI는 서버를 내장하지 않는다. 정적 자산(`crates/cairn-server/web/`)은 외부 CDN 없이 빌드 시 `cairnd` 바이너리에 임베드한다.
 
 1. **지식 지도(Map)**.
    - `GET /api/map` 데이터를 2단계 SVG 클러스터 지도로 렌더링한다.

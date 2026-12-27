@@ -9,7 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const BATCH_TRAILER: &str = "Knowledge-Studio-Batch: compile";
+const BATCH_TRAILER: &str = "Cairn-Batch: compile";
+const REVERT_TRAILER_PREFIX: &str = "Cairn-Revert-Of: ";
 
 #[derive(Debug)]
 pub enum GitError {
@@ -348,7 +349,7 @@ fn structured_message(subject: &str, batch: &CommitBatch) -> String {
             .map(SourceId::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        message.push_str(&format!("Knowledge-Studio-Sources: {ids}\n"));
+        message.push_str(&format!("Cairn-Sources: {ids}\n"));
     }
     if !batch.node_ids.is_empty() {
         let ids = batch
@@ -357,7 +358,7 @@ fn structured_message(subject: &str, batch: &CommitBatch) -> String {
             .map(NodeId::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        message.push_str(&format!("Knowledge-Studio-Nodes: {ids}\n"));
+        message.push_str(&format!("Cairn-Nodes: {ids}\n"));
     }
     if !batch.conflict_ids.is_empty() {
         let ids = batch
@@ -366,7 +367,7 @@ fn structured_message(subject: &str, batch: &CommitBatch) -> String {
             .map(ConflictId::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        message.push_str(&format!("Knowledge-Studio-Conflicts: {ids}\n"));
+        message.push_str(&format!("Cairn-Conflicts: {ids}\n"));
     }
     message
 }
@@ -378,6 +379,40 @@ pub struct RevertReport {
     pub files: Vec<String>,
 }
 
+fn latest_unreverted_compile_commit(root: &Path) -> Result<Option<String>, GitError> {
+    let log = git_stdout(
+        root,
+        &[
+            "log",
+            "--format=%H",
+            "--fixed-strings",
+            "--grep=Cairn-Batch: compile",
+            "--grep=Knowledge-Studio-Batch: compile",
+        ],
+    )?;
+    for commit in log.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let revert_pattern = format!("{REVERT_TRAILER_PREFIX}{commit}");
+        let reverted = run_git(
+            root,
+            &[
+                "log",
+                "--format=%H",
+                "--fixed-strings",
+                "--grep",
+                &revert_pattern,
+            ],
+        )?;
+        if reverted.status.success()
+            && String::from_utf8_lossy(&reverted.stdout)
+                .lines()
+                .all(|line| line.trim().is_empty())
+        {
+            return Ok(Some(commit.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 pub fn revert_commit(vault: &Vault) -> Result<RevertReport, GitError> {
     let root = vault.root();
     ensure_repo(root)?;
@@ -385,35 +420,35 @@ pub fn revert_commit(vault: &Vault) -> Result<RevertReport, GitError> {
     if !status.is_empty() {
         return Err(GitError::DirtyWorktree(dirty_files_from_status(&status)));
     }
-    let log = git_stdout(
-        root,
-        &[
-            "log",
-            "--format=%H",
-            "--grep=Knowledge-Studio-Batch: compile",
-            "-n",
-            "1",
-        ],
-    )?;
-    let target = log
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-        .ok_or(GitError::NoCompileCommit)?;
+    let target = latest_unreverted_compile_commit(root)?.ok_or(GitError::NoCompileCommit)?;
 
-    let output = run_git(root, &["revert", "--no-edit", &target])?;
+    let output = run_git(root, &["revert", "--no-commit", &target])?;
     if !output.status.success() {
         let files = unmerged_files(root)?;
         abort_revert(root)?;
         if files.is_empty() {
-            return Err(command_error(&["revert", "--no-edit", &target], &output));
+            return Err(command_error(&["revert", "--no-commit", &target], &output));
         }
         return Err(GitError::RevertConflict {
             commit: target,
             files,
         });
     }
+
+    // Sources are immutable. A compile commit may have staged newly ingested
+    // sources, so restore the pre-revert source tree before creating the revert
+    // commit. Only derived nodes, maps, and conflicts are reverted.
+    let tracked_sources = git_stdout(
+        root,
+        &["ls-tree", "-r", "--name-only", "HEAD", "--", "sources"],
+    )?;
+    if !tracked_sources.is_empty() {
+        run_git_checked(root, &["checkout", "HEAD", "--", "sources"])?;
+    }
+
+    let subject = git_stdout(root, &["log", "-1", "--format=%s", &target])?;
+    let message = format!("Revert \"{subject}\"\n\n{REVERT_TRAILER_PREFIX}{target}\n");
+    run_git_checked(root, &["commit", "-m", &message])?;
     let revert_commit = head_commit(root)?;
     let files_output = run_git_checked(
         root,
@@ -445,7 +480,9 @@ fn abort_revert(root: &Path) -> Result<(), GitError> {
         return Ok(());
     }
     let combined = command_output(&output).to_ascii_lowercase();
-    if combined.contains("no revert in progress") {
+    if combined.contains("no revert in progress")
+        || combined.contains("no cherry-pick or revert in progress")
+    {
         return Ok(());
     }
     Err(command_error(&["revert", "--abort"], &output))

@@ -13,4 +13,5 @@ serde_yaml_ng = "0.10.0"
 sha2 = "0.11.3"
 toml = "1.2.3"
 ulid = "3.0.0"
+url = "2.5.9"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

@@ -341,6 +341,9 @@ fn revert_commit_reverts_last_compile_batch_cleanly() {
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-m", "chore: seed vault"]);
 
+    let source = vault
+        .ingest_source("revert-source.md", b"# revert source\n", 1)
+        .expect("ingest source");
     let node = make_node(NodeId::new(), "되돌릴 결정", "inventory-policy", 1);
     vault.write_node(&node).expect("write node");
     rebuild_maps(&vault).expect("rebuild maps");
@@ -348,6 +351,7 @@ fn revert_commit_reverts_last_compile_batch_cleanly() {
         &vault,
         &CommitBatch {
             summary: "add revert target".to_owned(),
+            source_ids: vec![source.id.clone()],
             node_ids: vec![node.id.clone()],
             ..CommitBatch::default()
         },
@@ -355,6 +359,8 @@ fn revert_commit_reverts_last_compile_batch_cleanly() {
     .expect("auto commit");
     assert!(report.committed);
     let compile_commit = report.commit.clone().expect("compile commit hash");
+    let source_dir = vault.source_dir(&source.id);
+    assert!(source_dir.join("raw.md").is_file());
     assert!(vault.node_path(&node.id).is_file());
 
     let revert = git::revert_commit(&vault).expect("revert compile batch");
@@ -366,10 +372,31 @@ fn revert_commit_reverts_last_compile_batch_cleanly() {
         revert.revert_commit
     );
     assert!(!vault.node_path(&node.id).exists());
+    assert!(
+        source_dir.join("raw.md").is_file()
+            && source_dir.join("extracted.txt").is_file()
+            && source_dir.join("meta.json").is_file(),
+        "revert must preserve immutable sources"
+    );
+    assert!(
+        revert
+            .files
+            .iter()
+            .all(|path| !path.starts_with("sources/")),
+        "revert should not touch sources: {:?}",
+        revert.files
+    );
     let map = fs::read_to_string(vault.maps_dir().join("MAP.md")).expect("read reverted map");
     assert!(!map.contains(&node.title));
     assert_eq!(
         git::porcelain_status(&root).expect("status after revert"),
+        ""
+    );
+
+    let second = git::revert_commit(&vault).expect_err("only one compile batch exists");
+    assert!(matches!(second, git::GitError::NoCompileCommit));
+    assert_eq!(
+        git::porcelain_status(&root).expect("status after second revert attempt"),
         ""
     );
 }

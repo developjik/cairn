@@ -1,7 +1,7 @@
 #!/bin/sh
 # macOS용 배포판을 만든다.
 # 산출물:
-#   dist/Cairn-<version>-macos-universal.zip             (더블클릭 앱)
+#   dist/Cairn-<version>-macos-universal.zip             (더블클릭 UI 앱)
 #   dist/cairn-<version>-macos-universal.tar.gz          (CLI + README)
 set -eu
 
@@ -24,21 +24,26 @@ if ! rustup target list --installed 2>/dev/null | grep -q '^aarch64-apple-darwin
   rustup target add aarch64-apple-darwin
 fi
 
-cargo build --release --target aarch64-apple-darwin -p cairn-app
-cargo build --release --target x86_64-apple-darwin -p cairn-app
+cargo build --release --target aarch64-apple-darwin -p cairn-cli -p cairn-server
+cargo build --release --target x86_64-apple-darwin -p cairn-cli -p cairn-server
 
 lipo -create \
   "$REPO_DIR/target/aarch64-apple-darwin/release/cairn" \
   "$REPO_DIR/target/x86_64-apple-darwin/release/cairn" \
   -output "$STAGE/cairn"
-chmod +x "$STAGE/cairn"
-file "$STAGE/cairn"
+lipo -create \
+  "$REPO_DIR/target/aarch64-apple-darwin/release/cairnd" \
+  "$REPO_DIR/target/x86_64-apple-darwin/release/cairnd" \
+  -output "$STAGE/cairnd"
+chmod +x "$STAGE/cairn" "$STAGE/cairnd"
+file "$STAGE/cairn" "$STAGE/cairnd"
 
-cp "$STAGE/cairn" "$APP/Contents/Resources/cairn"
+cp "$STAGE/cairnd" "$APP/Contents/Resources/cairnd"
 cp "$REPO_DIR/README.md" "$APP/Contents/Resources/README.md"
 cp "$STAGE/cairn" "$CLI_STAGE/cairn"
+cp "$STAGE/cairnd" "$CLI_STAGE/cairnd"
 cp "$REPO_DIR/README.md" "$CLI_STAGE/README.md"
-chmod +x "$APP/Contents/Resources/cairn" "$CLI_STAGE/cairn"
+chmod +x "$APP/Contents/Resources/cairnd" "$CLI_STAGE/cairn" "$CLI_STAGE/cairnd"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -63,19 +68,19 @@ cat > "$APP/Contents/MacOS/Cairn" <<'EOF'
 set -eu
 
 RESOURCES=$(CDPATH= cd -- "$(dirname -- "$0")/../Resources" && pwd)
-BIN="$RESOURCES/cairn"
+BIN="$RESOURCES/cairnd"
 export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
 
 VAULT=${CAIRN_VAULT:-"${HOME}/Documents/Cairn Vault"}
 if [ ! -f "${VAULT}/vault.toml" ]; then
-  "${BIN}" init "${VAULT}" >/dev/null
+  "${BIN}" --vault "${VAULT}" --init-only >/dev/null
   if [ "${CAIRN_SKIP_SETUP_UI:-}" != "1" ]; then
     /usr/bin/osascript -e 'display dialog "처음 설정이 필요합니다.\n\n열린 vault.toml의 [llm] 설정을 한 번만 확인해 주세요.\n설정이 끝나면 이 앱을 다시 열면 됩니다." buttons {"확인"} default button 1' >/dev/null 2>&1 || true
     /usr/bin/open -e "${VAULT}/vault.toml" >/dev/null 2>&1 || true
   fi
 fi
 
-exec "${BIN}" --vault "${VAULT}" ui "$@"
+exec "${BIN}" --vault "${VAULT}" "$@"
 EOF
 chmod +x "$APP/Contents/MacOS/Cairn"
 
@@ -85,7 +90,7 @@ ZIP="$DIST/Cairn-${VERSION}-macos-universal.zip"
 TARBALL="$DIST/cairn-${VERSION}-macos-universal.tar.gz"
 rm -f "$ZIP" "$TARBALL"
 (cd "$STAGE" && zip -qry "$ZIP" "Cairn.app")
-tar -czf "$TARBALL" -C "$CLI_STAGE" README.md cairn
+tar -czf "$TARBALL" -C "$CLI_STAGE" README.md cairn cairnd
 
 rm -rf "$STAGE"
 

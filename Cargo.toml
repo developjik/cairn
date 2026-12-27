@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cairn-core", "crates/cairn-app"]
+members = ["crates/cairn-core", "crates/cairn-cli", "crates/cairn-server"]
 resolver = "3"
 
 [profile.release]

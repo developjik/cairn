@@ -245,6 +245,29 @@ fn pi_rpc_prompt_stream_parses_answer() {
 }
 
 #[test]
+fn pi_empty_model_selects_active_or_available_model() {
+    let temp = TestDir::new();
+    let agent = temp.path.join("agent");
+    let stub = pi_stub(
+        &temp.path,
+        "1.12.0",
+        r#"{"status":"ready","provider":"openai-codex","authType":"oauth"}"#,
+        0,
+        "text",
+        None,
+    );
+    let provider = PiProvider::with_binary(&agent, "openai-codex", stub);
+    let answer = provider
+        .complete(
+            "",
+            request("compile this", Duration::from_secs(10)),
+            CancelFlag::default(),
+        )
+        .expect("empty model should use active or available model");
+    assert_eq!(answer, "planned answer");
+}
+
+#[test]
 fn pi_rpc_aborts_on_tool_execution_start() {
     let temp = TestDir::new();
     let agent = temp.path.join("agent");

@@ -88,6 +88,64 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<String, LlmError>;
 }
 
+/// Runs a fallback adapter when the primary adapter fails for a non-cancel
+/// reason. The primary adapter's id stays the reported provider id.
+pub struct FallbackProvider {
+    primary: Box<dyn LlmProvider>,
+    fallback: Box<dyn LlmProvider>,
+    primary_id: &'static str,
+}
+
+impl FallbackProvider {
+    pub fn new(primary: Box<dyn LlmProvider>, fallback: Box<dyn LlmProvider>) -> Self {
+        Self {
+            primary_id: primary.id(),
+            primary,
+            fallback,
+        }
+    }
+}
+
+impl LlmProvider for FallbackProvider {
+    fn id(&self) -> &'static str {
+        self.primary_id
+    }
+
+    fn probe(&self) -> Result<Vec<String>, LlmError> {
+        match self.primary.probe() {
+            Ok(models) => Ok(models),
+            Err(_) => self.fallback.probe(),
+        }
+    }
+
+    fn complete(
+        &self,
+        model: &str,
+        req: LlmRequest,
+        cancel: CancelFlag,
+    ) -> Result<String, LlmError> {
+        match self.primary.complete(model, req.clone(), cancel.clone()) {
+            Ok(answer) => Ok(answer),
+            Err(primary_error) => {
+                if is_cancelled(&cancel) {
+                    return Err(cancelled_error());
+                }
+                self.fallback.complete(model, req, cancel).map_err(|fallback_error| {
+                    if matches!(fallback_error, LlmError::RateLimited { .. }) {
+                        fallback_error
+                    } else {
+                        LlmError::ProcessFailed(format!(
+                            "primary {} failed: {primary_error}; fallback {} failed: {fallback_error}",
+                            self.primary.id(),
+                            self.fallback.id()
+                        ))
+                    }
+                })
+            }
+        }
+    }
+}
+
 pub fn is_cancelled(cancel: &CancelFlag) -> bool {
     cancel.load(Ordering::Relaxed)
 }
@@ -429,6 +487,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_script(name: &str, body: &str) -> PathBuf {
@@ -500,6 +559,70 @@ mod tests {
             }
         );
         assert!(rate_limit_error("model not found").is_none());
+    }
+
+    struct FixedProvider {
+        id: &'static str,
+        answer: Result<&'static str, LlmError>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for FixedProvider {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn probe(&self) -> Result<Vec<String>, LlmError> {
+            Ok(vec!["model".to_owned()])
+        }
+
+        fn complete(
+            &self,
+            _model: &str,
+            _req: LlmRequest,
+            _cancel: CancelFlag,
+        ) -> Result<String, LlmError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match &self.answer {
+                Ok(answer) => Ok((*answer).to_owned()),
+                Err(error) => Err(error.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_provider_retries_after_primary_failure() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let primary = FixedProvider {
+            id: "primary",
+            answer: Err(LlmError::AuthRequired {
+                adapter: "primary".to_owned(),
+                login_hint: "login".to_owned(),
+            }),
+            calls: Arc::clone(&primary_calls),
+        };
+        let fallback = FixedProvider {
+            id: "fallback",
+            answer: Ok("fallback answer"),
+            calls: Arc::clone(&fallback_calls),
+        };
+        let chain = FallbackProvider::new(Box::new(primary), Box::new(fallback));
+        assert_eq!(chain.id(), "primary");
+        let answer = chain
+            .complete(
+                "",
+                LlmRequest {
+                    user_prompt: "hello".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    ..LlmRequest::default()
+                },
+                CancelFlag::default(),
+            )
+            .expect("fallback should answer");
+        assert_eq!(answer, "fallback answer");
+        assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

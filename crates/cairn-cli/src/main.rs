@@ -1,13 +1,15 @@
+mod client;
 mod mcp;
-mod server;
+mod watch;
 
-use cairn_core::pipeline::{IngestInput, PipelineError, VaultService};
+use cairn_core::pipeline::PipelineError;
 use cairn_core::registry::{Registry, VaultEntry, VaultPermission};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use client::{Daemon, IngestSource};
 use serde::Serialize;
 use serde_json::json;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -16,7 +18,8 @@ use std::time::Duration;
 #[command(
     name = "cairn",
     version,
-    about = "Cairn vectorless knowledge management CLI"
+    about = "Cairn vectorless knowledge management CLI",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Vault directory (defaults to CAIRN_VAULT or current directory)
@@ -26,7 +29,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
 }
 
 #[derive(Subcommand)]
@@ -66,15 +69,6 @@ enum Command {
     Status,
     /// Sync with the configured Git remote
     Sync,
-    /// Start the local HTTP/SSE server and open the 4-screen web UI
-    Ui {
-        /// Do not open the default browser automatically
-        #[arg(long)]
-        no_open: bool,
-        /// Loopback port to bind (0 picks a free port)
-        #[arg(long, default_value_t = 4317)]
-        port: u16,
-    },
     /// Run the stdio JSON-RPC 2.0 MCP server
     Mcp {
         /// Expose only read tools and reject write operations
@@ -166,12 +160,12 @@ enum ChoiceArg {
     Coexist,
 }
 
-impl From<ChoiceArg> for cairn_core::pipeline::ConflictResolutionChoice {
-    fn from(value: ChoiceArg) -> Self {
-        match value {
-            ChoiceArg::AdoptA => Self::AdoptA,
-            ChoiceArg::AdoptB => Self::AdoptB,
-            ChoiceArg::Coexist => Self::Coexist,
+impl ChoiceArg {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::AdoptA => "adopt_a",
+            Self::AdoptB => "adopt_b",
+            Self::Coexist => "coexist",
         }
     }
 }
@@ -212,69 +206,72 @@ fn main() -> ExitCode {
     }
 }
 
-fn vault_path(cli_vault: Option<PathBuf>) -> PathBuf {
+fn vault_path(cli_vault: Option<&Path>) -> PathBuf {
     cli_vault
+        .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("CAIRN_VAULT").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn open_service(cli_vault: Option<PathBuf>) -> Result<VaultService, PipelineError> {
-    VaultService::open(vault_path(cli_vault))
+fn open_daemon(cli_vault: Option<&Path>) -> Result<Daemon, PipelineError> {
+    open_daemon_at(&vault_path(cli_vault))
+}
+
+fn open_daemon_at(path: &Path) -> Result<Daemon, PipelineError> {
+    if !path.join("vault.toml").is_file() {
+        return Err(PipelineError::VaultNotFound {
+            path: path.to_path_buf(),
+        });
+    }
+    Daemon::start(path, false)
 }
 
 fn run(cli: Cli) -> Result<(), PipelineError> {
     let json_mode = cli.json;
-    let command = cli.command.unwrap_or(Command::Ui {
-        no_open: false,
-        port: 4317,
-    });
-    match command {
+    match cli.command {
         Command::Init { dir } => {
-            let name = dir
-                .file_name()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or("knowledge-vault")
-                .to_owned();
-            let service = VaultService::init(&dir, &name)?;
+            let daemon = Daemon::start(&dir, true)?;
+            let status = daemon.status()?;
             if json_mode {
                 print_json(&InitOutput {
                     initialized: true,
-                    vault: service.vault().root().display().to_string(),
-                    name: &name,
-                    llm_adapter: service.provider_id(),
+                    vault: status.vault.clone(),
+                    name: &status.name,
+                    llm_adapter: &status.llm_adapter,
                 })?;
             } else {
                 println!(
                     "initialized vault at {} ({}) using {} adapter",
-                    service.vault().root().display(),
-                    name,
-                    service.provider_id()
+                    status.vault, status.name, status.llm_adapter
                 );
             }
         }
         Command::Add { source, name } => {
-            let service = open_service(cli.vault)?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
             let input = if source == "-" {
                 let mut text = String::new();
                 io::stdin().read_to_string(&mut text).map_err(|error| {
                     PipelineError::InvalidArgument(format!("stdin read failed: {error}"))
                 })?;
-                IngestInput::Text {
+                IngestSource::Text {
                     name: name.unwrap_or_else(|| "stdin.txt".to_owned()),
                     text,
                 }
             } else if source.starts_with("http://") || source.starts_with("https://") {
-                IngestInput::Url(source)
+                IngestSource::Url(source)
             } else {
-                IngestInput::File(PathBuf::from(source))
+                IngestSource::File(source)
             };
-            let record = service.vault_ingest(&input)?;
-            let queued = service.is_pending(&record.id)?;
+            let response = daemon.ingest(input)?;
+            let record = response.source.ok_or_else(|| {
+                PipelineError::InvalidArgument(
+                    "ingest response did not include a source".to_owned(),
+                )
+            })?;
             if json_mode {
                 print_json(&IngestOutput {
                     source: &record,
-                    queued,
+                    queued: response.queued,
                 })?;
             } else {
                 println!(
@@ -283,13 +280,17 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                     record.original_name,
                     record.byte_len,
                     record.extracted_len,
-                    if queued { "queued" } else { "not queued" }
+                    if response.queued {
+                        "queued"
+                    } else {
+                        "not queued"
+                    }
                 );
             }
         }
         Command::Compile => {
-            let service = open_service(cli.vault)?;
-            let result = service.vault_compile()?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let result = daemon.compile()?;
             if json_mode {
                 print_json(&result)?;
             } else {
@@ -330,17 +331,17 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Search { query, limit } => {
-            let service = open_service(cli.vault)?;
-            let hits = service.vault_search(&query, limit)?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let response = daemon.search(&query, limit, false)?;
             if json_mode {
                 print_json(&SearchOutput {
-                    query: &query,
-                    hits: &hits,
+                    query: &response.query,
+                    hits: &response.hits,
                 })?;
-            } else if hits.is_empty() {
+            } else if response.hits.is_empty() {
                 println!("no matches for {query:?}");
             } else {
-                for hit in &hits {
+                for hit in &response.hits {
                     println!(
                         "{:.4} {} {} - {}",
                         hit.score, hit.node_id, hit.title, hit.summary
@@ -350,17 +351,25 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
         }
         Command::Ask { question, vaults } => {
             let result = if vaults.is_empty() {
-                open_service(cli.vault)?.vault_ask(&question)?
+                let daemon = open_daemon(cli.vault.as_deref())?;
+                daemon.ask(&question, &[], false)?
             } else {
                 let registry = Registry::load_default()
                     .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
-                cairn_core::pipeline::vault_ask_registry(&question, &registry, &vaults)?
+                let selector = vaults.first().ok_or_else(|| {
+                    PipelineError::InvalidArgument("at least one vault id is required".to_owned())
+                })?;
+                let entry = registry
+                    .resolve(selector)
+                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                let daemon = open_daemon_at(&entry.path)?;
+                daemon.ask(&question, &vaults, false)?
             };
             print_ask_result(&result, json_mode)?;
         }
         Command::Map { topic } => {
-            let service = open_service(cli.vault)?;
-            let view = service.vault_map(topic.as_deref())?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let view = daemon.map(topic.as_deref())?;
             if json_mode {
                 print_json(&view)?;
             } else if let Some(content) = &view.topic_content {
@@ -370,8 +379,8 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Source { id, anchor } => {
-            let service = open_service(cli.vault)?;
-            let slice = service.vault_source_slice(&id, &anchor)?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let slice = daemon.source_slice(&id, &anchor)?;
             if json_mode {
                 print_json(&slice)?;
             } else {
@@ -383,10 +392,10 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Conflicts(args) => {
-            let service = open_service(cli.vault)?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
             match args.action {
                 None | Some(ConflictsAction::List) => {
-                    let report = service.vault_conflicts()?;
+                    let report = daemon.conflicts()?;
                     if json_mode {
                         print_json(&report)?;
                     } else if report.total == 0 {
@@ -423,7 +432,7 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                     condition,
                 }) => {
                     let result =
-                        service.resolve_conflict_with_condition(&id, choice.into(), condition)?;
+                        daemon.resolve_conflict(&id, choice.wire(), condition.as_deref())?;
                     if json_mode {
                         print_json(&result)?;
                     } else {
@@ -438,8 +447,8 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Lint => {
-            let service = open_service(cli.vault)?;
-            let report = service.vault_lint()?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let report = daemon.lint()?;
             if json_mode {
                 print_json(&report)?;
             } else {
@@ -455,8 +464,8 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Status => {
-            let service = open_service(cli.vault)?;
-            let report = service.vault_status()?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let report = daemon.status()?;
             if json_mode {
                 print_json(&report)?;
             } else {
@@ -464,8 +473,8 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
             }
         }
         Command::Sync => {
-            let service = open_service(cli.vault)?;
-            let report = service.vault_sync()?;
+            let daemon = open_daemon(cli.vault.as_deref())?;
+            let report = daemon.sync()?;
             if json_mode {
                 print_json(&report)?;
             } else {
@@ -479,21 +488,6 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                 );
             }
         }
-        Command::Ui { no_open, port } => {
-            let root = vault_path(cli.vault);
-            let service = server::open_or_init_service(&root)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    PipelineError::InvalidArgument(format!(
-                        "failed to start async runtime: {error}"
-                    ))
-                })?;
-            runtime
-                .block_on(server::serve(service, port, !no_open))
-                .map_err(PipelineError::InvalidArgument)?;
-        }
         Command::Mcp { read_only } => {
             mcp::run(cli.vault, read_only)?;
         }
@@ -505,8 +499,10 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                 backoff_base_ms,
                 backoff_max_ms,
             } => {
-                let service = open_service(cli.vault)?;
-                let root = service.vault().root().to_path_buf();
+                let root = vault_path(cli.vault.as_deref());
+                if !root.join("vault.toml").is_file() {
+                    return Err(PipelineError::VaultNotFound { path: root });
+                }
                 let watch_dir = dir.clone().unwrap_or_else(|| root.join("inbox"));
                 let cancel = cairn_core::llm::CancelFlag::default();
                 install_sigint_handler(cancel.clone())?;
@@ -526,8 +522,7 @@ fn run(cli: Cli) -> Result<(), PipelineError> {
                         debounce_ms
                     );
                 }
-                let report = cairn_core::agent::run_agent(&service, &options, cancel)
-                    .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+                let report = watch::run(&root, &options, cancel)?;
                 if json_mode {
                     print_json(&report)?;
                 } else {

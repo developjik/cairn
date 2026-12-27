@@ -5,7 +5,7 @@ use crate::domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -304,6 +304,16 @@ pub struct Vault {
     config: VaultConfig,
 }
 
+/// Exclusive cross-process guard for vault mutations.
+///
+/// `cairn` CLI, `cairnd` UI server, and MCP processes share one vault on disk.
+/// Holding this lock serializes writes (including compile, sync, conflict
+/// resolution, and revert) across processes. Dropping it releases the OS lock.
+#[derive(Debug)]
+pub struct VaultLock {
+    _file: File,
+}
+
 impl Vault {
     pub fn init(root: impl AsRef<Path>, name: &str) -> Result<Self, VaultError> {
         let root = root.as_ref().to_path_buf();
@@ -349,6 +359,23 @@ impl Vault {
 
     pub fn config(&self) -> &VaultConfig {
         &self.config
+    }
+
+    /// Acquire the vault-wide write lock, blocking until another process
+    /// releases it.
+    pub fn lock_writes(&self) -> Result<VaultLock, VaultError> {
+        let directory = self.root.join(".cairn");
+        fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
+        let path = directory.join("vault.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| io_error(&path, error))?;
+        file.lock().map_err(|error| io_error(&path, error))?;
+        Ok(VaultLock { _file: file })
     }
 
     pub fn nodes_dir(&self) -> PathBuf {

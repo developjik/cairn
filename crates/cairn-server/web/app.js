@@ -250,6 +250,71 @@
     return positions;
   }
 
+  function bindMapPanZoom(svg) {
+    if (svg.dataset.panZoomBound) return;
+    svg.dataset.panZoomBound = 'true';
+    let drag = null;
+    const apply = () => {
+      const view = svg._mapView;
+      if (!view) return;
+      view.viewport.setAttribute(
+        'transform',
+        `translate(${view.panX} ${view.panY}) scale(${view.scale})`,
+      );
+    };
+    svg.addEventListener('wheel', (event) => {
+      const view = svg._mapView;
+      if (!view || !svg._hasTopics) return;
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+      view.scale = Math.max(0.6, Math.min(3.2, view.scale * factor));
+      apply();
+    }, { passive: false });
+    svg.addEventListener('pointerdown', (event) => {
+      const view = svg._mapView;
+      if (!view || !svg._hasTopics || event.button !== 0) return;
+      if (event.target && event.target.closest && event.target.closest('.topic-card')) return;
+      drag = {
+        x: event.clientX,
+        y: event.clientY,
+        panX: view.panX,
+        panY: view.panY,
+      };
+      svg.setPointerCapture?.(event.pointerId);
+      svg.classList.add('dragging');
+    });
+    svg.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      const view = svg._mapView;
+      if (!view) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      view.panX = drag.panX + (event.clientX - drag.x) * (900 / rect.width);
+      view.panY = drag.panY + (event.clientY - drag.y) * (620 / rect.height);
+      apply();
+    });
+    const endDrag = (event) => {
+      if (!drag) return;
+      drag = null;
+      svg.classList.remove('dragging');
+      try {
+        svg.releasePointerCapture?.(event.pointerId);
+      } catch {
+        // pointer capture may already be released
+      }
+    };
+    svg.addEventListener('pointerup', endDrag);
+    svg.addEventListener('pointercancel', endDrag);
+    svg.addEventListener('dblclick', () => {
+      const view = svg._mapView;
+      if (!view) return;
+      view.scale = 1;
+      view.panX = 0;
+      view.panY = 0;
+      apply();
+    });
+  }
+
   function renderClusterMap(svg, data, options = {}) {
     if (!svg) return;
     svg.innerHTML = '';
@@ -268,8 +333,14 @@
     arrow.appendChild(svgEl('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: 'var(--border-strong)' }));
     defs.appendChild(arrow);
     svg.appendChild(defs);
+    const viewport = svgEl('g', { class: 'map-viewport' });
+    svg.appendChild(viewport);
+    svg._mapView = { viewport, scale: 1, panX: 0, panY: 0 };
+    bindMapPanZoom(svg);
+    const canvas = viewport;
 
     const topics = data.topics || [];
+    svg._hasTopics = topics.length > 0;
     const highlightTopics = options.highlightTopics || new Set();
     const usedNodes = options.usedNodes || new Set();
     const readNodes = options.readNodes || new Set();
@@ -284,9 +355,9 @@
       hubGroup.appendChild(svgEl('circle', { cx: hub.x, cy: hub.y, r: 56, fill: 'url(#hubGradient)' }));
       hubGroup.appendChild(svgEl('text', { x: hub.x, y: hub.y - 2, 'text-anchor': 'middle', class: 'hub-label' }, 'MAP'));
       hubGroup.appendChild(svgEl('text', { x: hub.x, y: hub.y + 18, 'text-anchor': 'middle', class: 'hub-sub' }, '0 nodes'));
-      svg.appendChild(hubGroup);
-      svg.appendChild(svgEl('text', { x: hub.x, y: hub.y + 120, class: 'empty-svg-text' }, '아직 지식이 없습니다'));
-      svg.appendChild(svgEl('text', { x: hub.x, y: hub.y + 146, class: 'empty-svg-text' }, '투입 · 컴파일 탭에서 문서를 추가하세요'));
+      canvas.appendChild(hubGroup);
+      canvas.appendChild(svgEl('text', { x: hub.x, y: hub.y + 120, class: 'empty-svg-text' }, '아직 지식이 없습니다'));
+      canvas.appendChild(svgEl('text', { x: hub.x, y: hub.y + 146, class: 'empty-svg-text' }, '투입 · 컴파일 탭에서 문서를 추가하세요'));
       return;
     }
 
@@ -307,7 +378,7 @@
         'marker-end': 'url(#edgeArrow)',
       });
       path.appendChild(svgEl('title', {}, `${slugTitle(edge.from)} → ${slugTitle(edge.to)} (${edge.rel}, ×${edge.weight})`));
-      svg.appendChild(path);
+      canvas.appendChild(path);
     }
 
     // Spokes from hub to each topic.
@@ -318,7 +389,7 @@
         x1: hub.x, y1: hub.y, x2: pos.cx, y2: pos.cy,
         class: `spoke ${active ? 'trace-active' : ''}`,
       });
-      svg.appendChild(spoke);
+      canvas.appendChild(spoke);
     });
 
     // Hub.
@@ -326,7 +397,7 @@
     hubGroup.appendChild(svgEl('circle', { cx: hub.x, cy: hub.y, r: 50, fill: 'url(#hubGradient)' }));
     hubGroup.appendChild(svgEl('text', { x: hub.x, y: hub.y - 2, 'text-anchor': 'middle', class: 'hub-label' }, 'MAP'));
     hubGroup.appendChild(svgEl('text', { x: hub.x, y: hub.y + 16, 'text-anchor': 'middle', class: 'hub-sub' }, `${data.nodes ? data.nodes.length : 0} nodes`));
-    svg.appendChild(hubGroup);
+    canvas.appendChild(hubGroup);
 
     // Topic cards.
     topics.forEach((topic, index) => {
@@ -393,7 +464,7 @@
           activate();
         }
       });
-      svg.appendChild(group);
+      canvas.appendChild(group);
     });
   }
 

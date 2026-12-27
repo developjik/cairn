@@ -163,7 +163,9 @@ code { font-family: var(--font-mono); font-size: 0.9em; background: var(--panel-
 .map-layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
 .map-canvas-panel { padding: 12px 12px 10px; }
 .svg-wrap { width: 100%; border-radius: 12px; background: radial-gradient(circle at 50% 45%, var(--panel-2), color-mix(in srgb, var(--panel-2) 55%, var(--panel))); border: 1px solid var(--border); overflow: hidden; }
-.svg-wrap svg { display: block; width: 100%; height: auto; max-height: 72vh; }
+.svg-wrap svg { display: block; width: 100%; height: auto; max-height: 72vh; cursor: grab; touch-action: none; }
+.svg-wrap svg.dragging { cursor: grabbing; }
+.map-viewport { transition: transform .04s linear; }
 .svg-wrap.compact svg { max-height: 58vh; }
 .legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 9px 6px 0; font-size: 11px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }

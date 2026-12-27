@@ -468,3 +468,57 @@ fn bench_fts_1000_nodes() {
     );
     assert!(p95 < Duration::from_millis(50), "search P95 took {p95:?}");
 }
+
+#[test]
+fn search_excludes_retired_nodes_and_readonly_matches_index() {
+    let (_directory, vault) = test_vault();
+    let active = make_node(
+        "주문 부분 예약 정책",
+        "가용 재고가 부족하면 부분 예약한다.",
+        "부분 예약 규칙 본문.",
+        Vec::new(),
+    );
+    let mut superseded = make_node(
+        "폐기된 부분 예약 정책",
+        "이전 부분 예약 정책이다.",
+        "부분 예약 이전 규칙.",
+        Vec::new(),
+    );
+    superseded.status = NodeStatus::Superseded {
+        by: active.id.clone(),
+    };
+    let mut archived = make_node(
+        "보관된 부분 예약 정책",
+        "보관된 부분 예약 정책이다.",
+        "부분 예약 보관 규칙.",
+        Vec::new(),
+    );
+    archived.status = NodeStatus::Archived;
+    for node in [&active, &superseded, &archived] {
+        vault.write_node(node).expect("write node");
+    }
+    index::sync(&vault).expect("sync index");
+
+    let hits = index::search(&vault, "부분예약을", 10).expect("indexed search");
+    let ids: Vec<_> = hits.iter().map(|hit| hit.node_id.clone()).collect();
+    assert!(ids.contains(&active.id), "active node missing: {hits:?}");
+    assert!(
+        !ids.contains(&superseded.id),
+        "superseded node returned: {hits:?}"
+    );
+    assert!(
+        !ids.contains(&archived.id),
+        "archived node returned: {hits:?}"
+    );
+
+    let readonly = cairn_core::pipeline::vault_search_readonly(&vault, "부분예약을", 10)
+        .expect("readonly search with index");
+    let readonly_ids: Vec<_> = readonly.iter().map(|hit| hit.node_id.clone()).collect();
+    assert_eq!(readonly_ids, vec![active.id.clone()]);
+
+    fs::remove_file(index_db_path(vault.root())).expect("remove index");
+    let fallback = cairn_core::pipeline::vault_search_readonly(&vault, "부분예약을", 10)
+        .expect("readonly in-memory fallback");
+    let fallback_ids: Vec<_> = fallback.iter().map(|hit| hit.node_id.clone()).collect();
+    assert_eq!(fallback_ids, vec![active.id]);
+}

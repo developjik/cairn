@@ -1,6 +1,6 @@
 use crate::domain::{KnowledgeNode, NodeId, NodeStatus, ValidationError, sha256_hex};
 use crate::vault::{Vault, VaultError, parse_node_document};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -318,137 +318,7 @@ impl SearchIndex {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, IndexError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let tokens = query_tokens(trimmed);
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let meaningful_chars = trimmed.chars().filter(|ch| !ch.is_whitespace()).count();
-        let mut scores: BTreeMap<String, f64> = BTreeMap::new();
-
-        if meaningful_chars >= 3 {
-            if let Some(expression) = word_match_expression(&tokens) {
-                collect_fts_scores(
-                    &self.conn,
-                    "nodes_fts_word",
-                    &expression,
-                    WORD_WEIGHT,
-                    &mut scores,
-                )?;
-            }
-            if let Some(expression) = trigram_match_expression(&tokens) {
-                collect_fts_scores(
-                    &self.conn,
-                    "nodes_fts_trigram",
-                    &expression,
-                    TRIGRAM_WEIGHT,
-                    &mut scores,
-                )?;
-            }
-        } else {
-            if let Some(expression) = word_match_expression(&tokens) {
-                collect_fts_scores(
-                    &self.conn,
-                    "nodes_fts_word",
-                    &expression,
-                    WORD_WEIGHT,
-                    &mut scores,
-                )?;
-            }
-            let needle = tokens.concat();
-            let like_hits = like_search(&self.conn, &needle)?;
-            for node_id in like_hits {
-                *scores.entry(node_id).or_insert(0.0) += LIKE_WEIGHT;
-            }
-        }
-
-        if scores.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut direct: Vec<(String, f64)> = scores.into_iter().collect();
-        direct.sort_by(|(a_id, a_score), (b_id, b_score)| {
-            b_score
-                .partial_cmp(a_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a_id.cmp(b_id))
-        });
-
-        let mut best_scores: BTreeMap<String, (f64, bool)> = BTreeMap::new();
-        for (node_id, score) in &direct {
-            best_scores.insert(node_id.clone(), (*score, false));
-        }
-
-        let seeds: Vec<(String, f64)> = direct
-            .iter()
-            .take(DIRECT_SEEDS.min(limit.max(1)))
-            .cloned()
-            .collect();
-        let mut edge_stmt = self.conn.prepare(
-            "SELECT DISTINCT CASE WHEN from_id = ?1 THEN to_id ELSE from_id END AS neighbor_id
-             FROM edges
-             WHERE (from_id = ?1 AND rel IN ('depends_on', 'contradicts'))
-                OR (to_id = ?1 AND rel IN ('depends_on', 'contradicts'))",
-        )?;
-        for (seed_id, seed_score) in &seeds {
-            let neighbors = edge_stmt
-                .query_map(params![seed_id], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for neighbor_id in neighbors {
-                if best_scores.contains_key(&neighbor_id) {
-                    continue;
-                }
-                let expanded_score = seed_score * GRAPH_EXPANSION_FACTOR;
-                best_scores
-                    .entry(neighbor_id)
-                    .and_modify(|(score, expanded)| {
-                        if expanded_score > *score {
-                            *score = expanded_score;
-                        }
-                        *expanded = true;
-                    })
-                    .or_insert((expanded_score, true));
-            }
-        }
-
-        let mut summary_stmt = self
-            .conn
-            .prepare("SELECT title, summary FROM nodes WHERE id = ?1")?;
-        let mut hits = Vec::with_capacity(best_scores.len());
-        for (node_id, (score, expanded)) in best_scores {
-            let node = match summary_stmt.query_row(params![node_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                Ok((title, summary)) => Some((title, summary)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(error) => return Err(IndexError::Sqlite(error)),
-            };
-            let Some((title, summary)) = node else {
-                continue;
-            };
-            let parsed_id = NodeId::parse(&node_id)?;
-            hits.push(SearchHit {
-                node_id: parsed_id,
-                title,
-                summary,
-                score,
-                expanded,
-            });
-        }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
-        hits.truncate(limit);
-        Ok(hits)
+        search_connection(&self.conn, query, limit)
     }
 
     pub fn node_count(&self) -> Result<usize, IndexError> {
@@ -457,6 +327,188 @@ impl SearchIndex {
             .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
         Ok(count as usize)
     }
+}
+
+fn visible_node_ids(conn: &Connection) -> Result<BTreeSet<String>, IndexError> {
+    let mut statement =
+        conn.prepare("SELECT id FROM nodes WHERE status NOT IN ('superseded', 'archived')")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+}
+
+fn search_connection(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, IndexError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = query_tokens(trimmed);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let meaningful_chars = trimmed.chars().filter(|ch| !ch.is_whitespace()).count();
+    let mut scores: BTreeMap<String, f64> = BTreeMap::new();
+
+    if meaningful_chars >= 3 {
+        if let Some(expression) = word_match_expression(&tokens) {
+            collect_fts_scores(
+                conn,
+                "nodes_fts_word",
+                &expression,
+                WORD_WEIGHT,
+                &mut scores,
+            )?;
+        }
+        if let Some(expression) = trigram_match_expression(&tokens) {
+            collect_fts_scores(
+                conn,
+                "nodes_fts_trigram",
+                &expression,
+                TRIGRAM_WEIGHT,
+                &mut scores,
+            )?;
+        }
+    } else {
+        if let Some(expression) = word_match_expression(&tokens) {
+            collect_fts_scores(
+                conn,
+                "nodes_fts_word",
+                &expression,
+                WORD_WEIGHT,
+                &mut scores,
+            )?;
+        }
+        let needle = tokens.concat();
+        let like_hits = like_search(conn, &needle)?;
+        for node_id in like_hits {
+            *scores.entry(node_id).or_insert(0.0) += LIKE_WEIGHT;
+        }
+    }
+
+    if scores.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let visible = visible_node_ids(conn)?;
+    let mut direct: Vec<(String, f64)> = scores
+        .into_iter()
+        .filter(|(node_id, _)| visible.contains(node_id))
+        .collect();
+    if direct.is_empty() {
+        return Ok(Vec::new());
+    }
+    direct.sort_by(|(a_id, a_score), (b_id, b_score)| {
+        b_score
+            .partial_cmp(a_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a_id.cmp(b_id))
+    });
+
+    let mut best_scores: BTreeMap<String, (f64, bool)> = BTreeMap::new();
+    for (node_id, score) in &direct {
+        best_scores.insert(node_id.clone(), (*score, false));
+    }
+
+    let seeds: Vec<(String, f64)> = direct
+        .iter()
+        .take(DIRECT_SEEDS.min(limit.max(1)))
+        .cloned()
+        .collect();
+    let mut edge_stmt = conn.prepare(
+        "SELECT DISTINCT CASE WHEN from_id = ?1 THEN to_id ELSE from_id END AS neighbor_id
+         FROM edges
+         WHERE (from_id = ?1 AND rel IN ('depends_on', 'contradicts'))
+            OR (to_id = ?1 AND rel IN ('depends_on', 'contradicts'))",
+    )?;
+    for (seed_id, seed_score) in &seeds {
+        let neighbors = edge_stmt
+            .query_map(params![seed_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for neighbor_id in neighbors {
+            if !visible.contains(&neighbor_id) || best_scores.contains_key(&neighbor_id) {
+                continue;
+            }
+            let expanded_score = seed_score * GRAPH_EXPANSION_FACTOR;
+            best_scores
+                .entry(neighbor_id)
+                .and_modify(|(score, expanded)| {
+                    if expanded_score > *score {
+                        *score = expanded_score;
+                    }
+                    *expanded = true;
+                })
+                .or_insert((expanded_score, true));
+        }
+    }
+
+    let mut summary_stmt = conn.prepare(
+        "SELECT title, summary FROM nodes
+         WHERE id = ?1 AND status NOT IN ('superseded', 'archived')",
+    )?;
+    let mut hits = Vec::with_capacity(best_scores.len());
+    for (node_id, (score, expanded)) in best_scores {
+        let node = match summary_stmt.query_row(params![node_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            Ok((title, summary)) => Some((title, summary)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(error) => return Err(IndexError::Sqlite(error)),
+        };
+        let Some((title, summary)) = node else {
+            continue;
+        };
+        let parsed_id = NodeId::parse(&node_id)?;
+        hits.push(SearchHit {
+            node_id: parsed_id,
+            title,
+            summary,
+            score,
+            expanded,
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+pub fn search_readonly(
+    db_path: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, IndexError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    search_connection(&conn, query, limit)
+}
+
+pub fn search_nodes_readonly(
+    nodes: &BTreeMap<NodeId, KnowledgeNode>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, IndexError> {
+    let mut conn = Connection::open_in_memory()?;
+    initialize_connection(&conn)?;
+    {
+        let tx = conn.transaction()?;
+        for node in nodes.values() {
+            index_node(&tx, node)?;
+        }
+        tx.commit()?;
+    }
+    search_connection(&conn, query, limit)
 }
 
 pub fn sync(vault: &Vault) -> Result<SyncReport, IndexError> {

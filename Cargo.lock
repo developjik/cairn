@@ -145,18 +145,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cairn-app"
+name = "cairn-cli"
 version = "0.2.0"
 dependencies = [
- "axum",
  "cairn-core",
  "clap",
- "futures-util",
- "rust-embed",
  "serde",
  "serde_json",
  "tokio",
- "tower",
+ "ureq",
 ]
 
 [[package]]
@@ -172,6 +169,22 @@ dependencies = [
  "toml",
  "ulid",
  "ureq",
+ "url",
+]
+
+[[package]]
+name = "cairn-server"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "cairn-core",
+ "clap",
+ "futures-util",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

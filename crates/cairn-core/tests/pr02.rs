@@ -493,6 +493,26 @@ fn validate_maps_detects_tampering() {
 }
 
 #[test]
+fn vault_write_lock_blocks_another_handle_until_release() {
+    let (directory, vault) = test_vault();
+    let other = Vault::open(&directory.path).expect("open second handle");
+    let first = vault.lock_writes().expect("first lock");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _second = other.lock_writes().expect("second lock");
+        tx.send(()).expect("signal second lock");
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "second writer acquired the lock while the first still held it"
+    );
+    drop(first);
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("second writer should acquire after release");
+    handle.join().expect("join writer thread");
+}
+
+#[test]
 fn atomic_write_leaves_no_temp_files() {
     let (_directory, vault) = test_vault();
     let path = vault.root().join("atomic.txt");

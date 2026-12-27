@@ -42,7 +42,13 @@ fallback_adapter = ""
 pi_profile = "isolated"
 ```
 
-터미널에서 한 번 `pi auth login openai-codex`로 로그인합니다. 다른 Pi 제공자를 쓸 때는 `provider`와 `model`을 그 값으로 바꿉니다.
+기본값 `pi_profile = "isolated"`는 Vault 안의 앱 전용 프로필을 쓰므로 그 프로필에 로그인해야 합니다. 보관함이 만들어진 뒤 터미널에서 한 번 아래를 실행합니다.
+
+```bash
+pi --agent-dir "$HOME/Documents/Cairn Vault/.cairn/pi-agent" auth login openai-codex
+```
+
+이미 쓰는 Pi 프로필에 로그인되어 있다면 `vault.toml`의 `pi_profile`을 `"user"`로 바꾸면 기존 로그인을 재사용합니다. `model`을 비워 두면 Pi의 현재 활성 모델이나 해당 provider의 첫 번째 사용 가능 모델을 자동으로 선택합니다. 다른 Pi 제공자를 쓸 때는 `provider`와 `model`을 그 값으로 바꿉니다.
 
 예를 들어 OpenGateway의 `deepseek/deepseek-v4.1-flash-santa`를 이미 Pi에 설정해 두었다면:
 
@@ -75,7 +81,7 @@ model = "사용할-모델-이름"
 fallback_adapter = ""
 ```
 
-API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`로 전달합니다. 로컬 Ollama는 `primary_adapter = "ollama"`로 쓸 수 있습니다.
+API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`로 전달합니다. 로컬 Ollama는 `primary_adapter = "ollama"`로 쓸 수 있습니다. `fallback_adapter`를 설정하면 1차 어댑터가 인증 오류나 실행 오류로 실패할 때 대체 어댑터로 자동 재시도합니다.
 
 ### 3. 매일 사용하기
 
@@ -93,12 +99,15 @@ API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`�
 배포판을 만들거나 코드를 수정할 때만 Rust가 필요합니다. Rust 1.99.1(edition 2024)을 설치한 뒤:
 
 ```bash
-cargo build --release -p cairn-app
-./target/release/cairn --version
+cargo build --release -p cairn-cli -p cairn-server
+./target/release/cairn --version   # CLI + MCP + agent
+./target/release/cairnd --version  # UI 로컬 HTTP/SSE 서버
 
 # 배포용 앱(.app)과 CLI 압축 파일 만들기
 ./scripts/package-release.sh
 ```
+
+`cairn`과 `cairnd`는 같은 `cairn-core`를 공유하지만 별도 바이너리입니다. CLI는 UI 자산이나 웹 서버 코드를 포함하지 않고, UI 서버는 CLI 명령을 포함하지 않습니다. `cairn` 명령은 Vault 작업마다 짧은 수명의 `cairnd` 프로세스를 시작해 로컬 HTTP API를 호출하므로 `cairnd`가 `cairn` 옆이나 `PATH`에 있어야 합니다. 다른 위치의 서버 바이너리를 쓰려면 `CAIRN_SERVER_BIN` 환경 변수로 지정합니다. HTTP API의 원본 수집은 텍스트, 파일 업로드, 공개 http(s) URL만 받으며 로컬·사설망 URL은 차단합니다.
 
 저장소 루트의 `start-cairn.command`를 더블클릭해도 앱이 없을 때 자동으로 빌드한 뒤 UI를 엽니다. 보관함을 다른 폴더로 지정하려면:
 
@@ -120,11 +129,13 @@ CAIRN_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 ./cairn --vault ~/knowledge-vault search "부분 예약"
 ./cairn --vault ~/knowledge-vault ask "재고가 부족하면 주문을 어떻게 처리해?"
 
-# UI 열기
-./cairn --vault ~/knowledge-vault ui
+# UI 열기 (소스 빌드 기준)
+./target/release/cairnd --vault ~/knowledge-vault
 ```
 
-위 예시의 `./cairn`는 Releases에서 받은 CLI 압축을 풀었거나 `cargo build --release -p cairn-app`로 만든 바이너리 위치에 맞춰 사용하면 됩니다.
+`cairn` 명령은 내부적으로 `cairnd`를 임시로 실행해 HTTP로 통신합니다. `cairn`과 `cairnd`를 같은 폴더에 두거나 `CAIRN_SERVER_BIN`으로 서버 경로를 지정하세요.
+
+위 예시의 `./cairn`는 Releases에서 받은 CLI 압축을 풀었거나 `cargo build --release -p cairn-cli -p cairn-server`로 만든 바이너리 위치에 맞춰 사용하면 됩니다. CLI 압축에는 `cairn`과 `cairnd`가 함께 들어 있습니다. UI는 `Cairn.app` 또는 `cairnd`로 실행합니다.
 
 ## 고급 기능
 
@@ -143,9 +154,11 @@ CAIRN_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 ## 문제가 생기면
 
 - **AI 로그인이 필요하다고 나올 때** — `vault.toml`의 `[llm]` 설정과 로그인 상태를 확인합니다. Pi는 `pi auth login <provider>`, Claude는 `claude login` 등입니다.
-- **화면이 안 열릴 때** — 백그라운드에 이전 앱이 떠 있을 수 있습니다. 터미널에서 `cairn ui`가 출력한 주소를 브라우저에 붙여넣어도 됩니다.
+- **화면이 안 열릴 때** — 백그라운드에 이전 앱이나 `cairnd`가 떠 있을 수 있습니다. 터미널에서 `cairnd` 또는 `scripts/start-ui.sh`가 출력한 주소를 브라우저에 붙여넣어도 됩니다.
+- **CLI가 `cairnd`를 찾지 못할 때** — `cairnd`를 `cairn`과 같은 폴더에 두거나 `cargo build --release -p cairn-server`로 빌드한 뒤 `CAIRN_SERVER_BIN`을 설정합니다.
 - **검색 결과가 이상할 때** — 보관함 폴더의 `.cairn/`만 지우면 다음 실행 때 검색 인덱스가 자동으로 다시 만들어집니다. 원본 `sources/`, `nodes/`, `maps/`는 그대로 남습니다.
 - **같은 문서를 두 번 넣었을 때** — 같은 해시의 원본은 자동으로 한 번만 저장됩니다.
+- **URL을 가져오지 못할 때** — `localhost`, 사설 IP, 링크 로컬 주소는 SSRF 방지를 위해 차단됩니다. 공개 `http(s)` 주소만 넣으세요.
 
 ## 개발과 검증
 
@@ -153,7 +166,9 @@ CAIRN_VAULT="$HOME/Documents/내 지식" ./scripts/start-ui.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p cairn-app
+cargo build --release -p cairn-cli -p cairn-server
 ```
+
+브라우저 상호작용과 지도 줌·팬을 확인하려면 Playwright가 설치된 환경에서 `python3 scripts/ui-smoke.py`를 선택적으로 실행할 수 있습니다.
 
 초기 파도책방 데스크톱 프로토타입은 `archive/bookstore-prototype` 태그에 보존되어 있습니다.

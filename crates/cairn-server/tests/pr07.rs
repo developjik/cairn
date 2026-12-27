@@ -1,7 +1,3 @@
-#[path = "../src/server.rs"]
-#[allow(dead_code)]
-mod server;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -13,11 +9,11 @@ use cairn_core::domain::{
 use cairn_core::gate::normalized_excerpt_hash;
 use cairn_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
 use cairn_core::pipeline::VaultService;
+use cairn_server::server;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -40,7 +36,7 @@ impl TestDir {
             .as_nanos();
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cairn-app-pr07-{}-{nanos}-{sequence}",
+            "cairn-server-pr07-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("temp dir");
@@ -428,6 +424,23 @@ async fn missing_or_invalid_token_returns_401_for_all_endpoints() {
     )
     .await;
     assert_eq!(index.status(), StatusCode::OK);
+    let headers = index.headers();
+    assert!(
+        headers
+            .get("content-security-policy")
+            .is_some_and(|value| value.to_str().unwrap_or("").contains("default-src 'self'")),
+        "missing CSP: {headers:?}"
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     let html = body_text(index).await;
     assert!(html.contains("Cairn"));
     assert!(html.contains(&format!("window.CAIRN_TOKEN = \"{TOKEN}\"")));
@@ -515,20 +528,37 @@ async fn full_http_flow_ingest_compile_map_ask_slice_conflicts_sync_revert() {
         .expect("upload id")
         .to_owned();
 
-    // JSON path ingest.
+    // Arbitrary local path ingest is rejected by the HTTP API.
     let path_doc = temp.path.join("path-doc.md");
     fs::write(
         &path_doc,
         "# 경로 문서\n\n파일 경로로 수집한 예약 정책입니다.\n",
     )
     .expect("write path doc");
-    let path_ingest = json_response(
+    let path_rejected = json_response(
         send(
             &app,
             Method::POST,
             "/api/ingest",
             Some(TOKEN),
             Some(json_body(json!({"path": path_doc.display().to_string()}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(path_rejected.0, StatusCode::BAD_REQUEST);
+    // The CLI reads local files itself and sends their named text content.
+    let path_ingest = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            Some(TOKEN),
+            Some(json_body(json!({
+                "name": "path-doc.md",
+                "text": "# 경로 문서\n\n파일 경로로 수집한 예약 정책입니다.\n"
+            }))),
             Some("application/json"),
         )
         .await,
@@ -676,32 +706,37 @@ async fn full_http_flow_ingest_compile_map_ask_slice_conflicts_sync_revert() {
     assert_eq!(conflicts.0, StatusCode::OK);
     assert_eq!(conflicts.1["total"], 0);
 
-    // URL ingest via a local HTTP server, then compile.
+    // Loopback URL ingest is blocked, then a named text source is compiled.
     let body = "# URL 문서\n\nURL로 가져온 예약 안내입니다.\n";
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind url server");
-    let port = listener.local_addr().expect("url addr").port();
-    let server_body = body.to_owned();
-    std::thread::spawn(move || {
-        if let Ok((mut socket, _)) = listener.accept() {
-            let mut buffer = [0u8; 2048];
-            let _ = socket.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                server_body.len(),
-                server_body
-            );
-            let _ = socket.write_all(response.as_bytes());
-        }
-    });
+    let blocked_url = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/ingest",
+            Some(TOKEN),
+            Some(json_body(json!({"url": "http://127.0.0.1:9/notes.md"}))),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(blocked_url.0, StatusCode::BAD_REQUEST);
+    assert!(
+        blocked_url.1["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("blocked")
+    );
     let url_ingest = json_response(
         send(
             &app,
             Method::POST,
             "/api/ingest",
             Some(TOKEN),
-            Some(json_body(
-                json!({"url": format!("http://127.0.0.1:{port}/notes.md")}),
-            )),
+            Some(json_body(json!({
+                "name": "url-notes.md",
+                "text": body
+            }))),
             Some("application/json"),
         )
         .await,
@@ -716,6 +751,11 @@ async fn full_http_flow_ingest_compile_map_ask_slice_conflicts_sync_revert() {
     assert_ne!(url_source, text_source);
     assert_ne!(upload_source, url_source);
 
+    let source_count_before_revert = fs::read_dir(temp.vault_path().join("sources"))
+        .expect("sources dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
     let compile2 =
         json_response(send(&app, Method::POST, "/api/compile", Some(TOKEN), None, None).await)
             .await;
@@ -747,6 +787,34 @@ async fn full_http_flow_ingest_compile_map_ask_slice_conflicts_sync_revert() {
     let status_after =
         json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
     assert_eq!(status_after.1["node_count"], 3);
+    let source_count_after_revert = fs::read_dir(temp.vault_path().join("sources"))
+        .expect("sources dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(source_count_before_revert, source_count_after_revert);
+    // A second revert rolls back the previous compile batch and still keeps sources.
+    let second_revert =
+        json_response(send(&app, Method::POST, "/api/revert", Some(TOKEN), None, None).await).await;
+    assert_eq!(second_revert.0, StatusCode::OK);
+    let status_after_second =
+        json_response(send(&app, Method::GET, "/api/status", Some(TOKEN), None, None).await).await;
+    assert_eq!(status_after_second.1["node_count"], 0);
+    let source_count_after_second = fs::read_dir(temp.vault_path().join("sources"))
+        .expect("sources dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(source_count_before_revert, source_count_after_second);
+    let third_revert =
+        json_response(send(&app, Method::POST, "/api/revert", Some(TOKEN), None, None).await).await;
+    assert_eq!(third_revert.0, StatusCode::BAD_REQUEST);
+    assert!(
+        third_revert.1["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no compile batch")
+    );
 }
 
 #[tokio::test]
@@ -929,16 +997,16 @@ async fn conflicts_resolve_and_sse_emits_four_stage_events() {
 }
 
 #[test]
-fn cli_ui_subcommand_starts_loopback_server_and_prints_token_url() {
+fn cairnd_starts_loopback_server_and_prints_token_url() {
     let temp = TestDir::new();
     let vault = temp.vault_path();
     let vault_str = vault.display().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["ui", "--no-open", "--port", "0", "--vault", &vault_str])
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cairnd"))
+        .args(["--no-open", "--port", "0", "--vault", &vault_str])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn cairn ui");
+        .expect("spawn cairnd");
     let stdout = child.stdout.take().expect("stdout");
     let mut reader = std::io::BufReader::new(stdout);
     let mut line = String::new();
