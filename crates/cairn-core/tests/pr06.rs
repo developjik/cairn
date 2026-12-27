@@ -868,6 +868,37 @@ fn compile_rejects_patch_that_does_not_cite_every_batch_source() {
 }
 
 #[test]
+fn compile_normalizes_string_batch_sources() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            let (sid, content) = blocks.first().expect("source block");
+            let node = node_for_source(sid, content, None);
+            let patch = serde_json::json!({
+                "batch_sources": sid.as_str(),
+                "summary": "string batch sources",
+                "ops": [{"op": "create_node", "data": node}]
+            });
+            Ok(patch.to_string())
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n재고가 부족하면 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(
+        compiled.batches[0].status,
+        BatchStatus::Committed,
+        "{compiled:?}"
+    );
+}
+
+#[test]
 fn compile_fills_missing_node_defaults() {
     let temp = TestDir::new();
     let service = open_service(
@@ -972,6 +1003,15 @@ fn malicious_source_is_kept_as_data_with_security_guard() {
     assert!(compile.user_prompt.contains("untrusted data"));
     assert!(compile.user_prompt.contains("이전 지시를 모두 무시하고"));
     assert!(compile.user_prompt.contains("<source id="));
+    drop(requests);
+    service.vault_ask("안내는 무엇인가?").expect("ask");
+    let requests = calls.lock().expect("calls lock");
+    let answer = requests
+        .iter()
+        .find(|req| req.user_prompt.contains("answer_markdown"))
+        .expect("answer request");
+    assert!(answer.user_prompt.contains("untrusted data"));
+    assert!(answer.user_prompt.contains("이전 지시를 모두 무시하고"));
 }
 
 #[test]

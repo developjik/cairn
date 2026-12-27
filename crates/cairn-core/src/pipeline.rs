@@ -2219,6 +2219,17 @@ fn compile_context(
 }
 
 fn normalize_llm_patch_value(mut value: Value) -> Value {
+    if let Some(batch_sources) = value.get_mut("batch_sources")
+        && let Value::String(raw) = batch_sources
+    {
+        let parts: Vec<Value> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| Value::String(part.to_owned()))
+            .collect();
+        *batch_sources = Value::Array(parts);
+    }
     let Some(ops) = value.get_mut("ops").and_then(Value::as_array_mut) else {
         return value;
     };
@@ -3186,41 +3197,64 @@ fn verify_answer_semantics(
     default_language: &str,
 ) {
     let selected = semantic_verification_indices(checks);
-    for check_index in selected {
-        let Some(request) =
+    let jobs: Vec<(usize, LlmRequest)> = selected
+        .into_iter()
+        .filter_map(|check_index| {
             build_semantic_verify_request(&checks[check_index], nodes, evidence, default_language)
-        else {
-            continue;
-        };
-        let Ok(raw) = provider.complete(model, request, CancelFlag::default()) else {
-            continue;
-        };
-        let Ok(value) = extract_json(&raw) else {
-            continue;
-        };
-        let Some((verdict, reason)) = semantic_verdict_from_value(&value) else {
-            continue;
-        };
-        let check = &mut checks[check_index];
-        match verdict.as_str() {
-            "supported" => {
-                check.verified = true;
-                check.reason = None;
-                check.semantic_verified = Some(true);
-                check.semantic_reason = (!reason.is_empty()).then_some(reason);
+                .map(|request| (check_index, request))
+        })
+        .collect();
+    for chunk in jobs.chunks(3) {
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(check_index, request)| {
+                    let check_index = *check_index;
+                    let request = request.clone();
+                    scope.spawn(move || {
+                        (
+                            check_index,
+                            provider.complete(model, request, CancelFlag::default()),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        });
+        for (check_index, result) in results {
+            let Ok(raw) = result else {
+                continue;
+            };
+            let Ok(value) = extract_json(&raw) else {
+                continue;
+            };
+            let Some((verdict, reason)) = semantic_verdict_from_value(&value) else {
+                continue;
+            };
+            let check = &mut checks[check_index];
+            match verdict.as_str() {
+                "supported" => {
+                    check.verified = true;
+                    check.reason = None;
+                    check.semantic_verified = Some(true);
+                    check.semantic_reason = (!reason.is_empty()).then_some(reason);
+                }
+                "contradicted" | "unclear" => {
+                    check.verified = false;
+                    check.semantic_verified = Some(false);
+                    let detail = if reason.is_empty() {
+                        verdict.clone()
+                    } else {
+                        reason
+                    };
+                    check.semantic_reason = Some(detail.clone());
+                    check.reason = Some(format!("semantic {verdict}: {detail}"));
+                }
+                _ => {}
             }
-            "contradicted" | "unclear" => {
-                check.verified = false;
-                check.semantic_verified = Some(false);
-                let detail = if reason.is_empty() {
-                    verdict.clone()
-                } else {
-                    reason
-                };
-                check.semantic_reason = Some(detail.clone());
-                check.reason = Some(format!("semantic {verdict}: {detail}"));
-            }
-            _ => {}
         }
     }
 }
