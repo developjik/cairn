@@ -127,6 +127,7 @@ primary_adapter = "pi"         # "pi" | "claude_cli" | "codex_cli" | "gemini_cli
 provider = "openai-codex"
 model = ""
 fallback_adapter = ""
+pi_profile = "isolated"        # "isolated" | "user" | "<path>" (Pi CLI profile directory)
 ```
 
 ### `nodes/<ulid>.md` 형식

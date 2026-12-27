@@ -177,6 +177,31 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+fn user_pi_profile_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".pi").join("agent")
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest);
+    }
+    PathBuf::from(path)
+}
+
 fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError> {
     let config = vault.config();
     let adapter = if config.llm.primary_adapter.trim().is_empty() {
@@ -186,11 +211,24 @@ fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError>
     };
     match adapter {
         "pi" => {
-            let agent_dir = vault.root().join(".ks").join("pi-agent");
-            Ok(Box::new(PiProvider::new(
-                agent_dir,
-                config.llm.provider.clone(),
-            )))
+            let profile = config.llm.pi_profile.trim();
+            if profile.is_empty() || profile == "isolated" {
+                let agent_dir = vault.root().join(".ks").join("pi-agent");
+                Ok(Box::new(PiProvider::new(
+                    agent_dir,
+                    config.llm.provider.clone(),
+                )))
+            } else {
+                let agent_dir = if profile == "user" || profile == "default" {
+                    user_pi_profile_dir()
+                } else {
+                    expand_tilde(profile)
+                };
+                Ok(Box::new(PiProvider::from_user_profile(
+                    agent_dir,
+                    config.llm.provider.clone(),
+                )))
+            }
         }
         "claude_cli" => Ok(Box::new(CliProvider::new(CliKind::Claude))),
         "codex_cli" => Ok(Box::new(CliProvider::new(CliKind::Codex))),
@@ -787,7 +825,7 @@ impl VaultService {
                     break;
                 }
             };
-            let patch: VaultPatch = match serde_json::from_value(value) {
+            let mut patch: VaultPatch = match serde_json::from_value(value) {
                 Ok(patch) => patch,
                 Err(error) => {
                     let message = format!("invalid VaultPatch JSON: {error}");
@@ -805,6 +843,21 @@ impl VaultService {
             let patch_sources: BTreeSet<SourceId> = patch.batch_sources.iter().cloned().collect();
             if patch_sources != batch_set {
                 let message = "VaultPatch batch_sources do not match the compiled batch".to_owned();
+                mark_queue_failure(&mut queue, &batch_set, &message);
+                self.save_queue(&queue)?;
+                outcomes.push(failed_outcome(
+                    batch_index,
+                    &batch,
+                    BatchStatus::Failed,
+                    message,
+                ));
+                break;
+            }
+
+            // LLMs cannot reliably compute SHA-256 hashes. The anchor itself is
+            // still validated against the immutable source; the excerpt hash is
+            // recomputed deterministically here before the strict commit gate.
+            if let Err(message) = repair_llm_citation_hashes(&self.vault, &mut patch) {
                 mark_queue_failure(&mut queue, &batch_set, &message);
                 self.save_queue(&queue)?;
                 outcomes.push(failed_outcome(
@@ -1489,6 +1542,42 @@ fn compile_context(
         .collect())
 }
 
+fn repair_llm_citation_hashes(vault: &Vault, patch: &mut VaultPatch) -> Result<(), String> {
+    let mut source_cache: BTreeMap<SourceId, String> = BTreeMap::new();
+    for op in &mut patch.ops {
+        let node = match op {
+            PatchOp::CreateNode(node) => Some(node),
+            PatchOp::UpdateNode { next, .. } => Some(next),
+            PatchOp::SupersedeNode { new_node, .. } => Some(new_node),
+            PatchOp::CreateConflict { .. } => None,
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        for citation in &mut node.citations {
+            if !vault.source_exists(&citation.source_id) {
+                return Err(format!(
+                    "citation source does not exist: {}",
+                    citation.source_id
+                ));
+            }
+            if !source_cache.contains_key(&citation.source_id) {
+                let extracted = vault
+                    .read_source_extracted(&citation.source_id)
+                    .map_err(|error| error.to_string())?;
+                source_cache.insert(citation.source_id.clone(), extracted);
+            }
+            let extracted = source_cache
+                .get(&citation.source_id)
+                .expect("source cache inserted above");
+            let excerpt = gate::extract_anchor(extracted, &citation.anchor)
+                .map_err(|error| error.to_string())?;
+            citation.excerpt_hash = gate::normalized_excerpt_hash(&excerpt);
+        }
+    }
+    Ok(())
+}
+
 fn build_compile_request(
     records: &[SourceRecord],
     texts: &[String],
@@ -1542,11 +1631,18 @@ Patch ops are tagged JSON objects:
 {"op":"update_node","data":{"id":"ULID","next":{...},"reason":"..."}}
 {"op":"supersede_node","data":{"old_id":"ULID","new_node":{...},"reason":"..."}}
 {"op":"create_conflict","data":{"topic":"slug","claim_a":"ULID","claim_b":"ULID","reason":"..."}}
-A KnowledgeNode requires: id (ULID), kind (fact|concept|decision|procedure|entity), title, summary,
-status (active), confidence (high|medium|low), valid_until (YYYY-MM-DD or null), topics (non-empty slugs),
-entities (strings), citations (at least one with source_id, anchor, excerpt_hash = SHA-256 of the
-normalized excerpt from the source), links (array of {rel,target}), body, updated_at (unix seconds).
-Never invent citations. Use the provided batch source ids and anchors."#;
+A KnowledgeNode object must use this exact JSON shape:
+{"id":"<26-char ULID>","kind":"decision","title":"...","summary":"...","status":{"state":"active"},"confidence":"high","valid_until":null,"topics":["inventory-policy"],"entities":["..."],"citations":[{"source_id":"<64-hex source id>","anchor":"L1-L3","excerpt_hash":"<64-hex SHA-256>"}],"links":[],"body":"...","updated_at":1766707200}
+Required fields: id (new 26-char ULID), kind (fact|concept|decision|procedure|entity), title, summary,
+status (ALWAYS an object like {"state":"active"}, never a plain string), confidence (high|medium|low),
+valid_until (YYYY-MM-DD or null), topics (non-empty lowercase slug array), entities (string array),
+citations (at least one object with source_id, anchor, excerpt_hash), links (array of {rel,target}),
+body (markdown), updated_at (unix seconds integer).
+`links.rel` must be exactly one of: supports, contradicts, relates_to, depends_on. Never use "related".
+`links.target` must be an existing node ULID or a node created earlier in the same patch; use [] when
+no link applies. Citations must reference the provided batch source ids; copy an exact line range
+(L1, L2-L5, etc.) from the source and compute excerpt_hash over that exact normalized excerpt with
+SHA-256 lowercase hex. Never invent citations or ids."#;
     LlmRequest {
         system_prompt: system.to_owned(),
         user_prompt: user,

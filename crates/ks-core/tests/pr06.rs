@@ -1,7 +1,7 @@
 use ks_core::Vault;
 use ks_core::domain::{
-    CitationAnchor, Confidence, ConflictRecord, KnowledgeNode, NodeId, NodeKind, NodeStatus,
-    PatchOp, SourceId, TopicSlug, VaultPatch,
+    CitationAnchor, Confidence, ConflictRecord, ExcerptHash, KnowledgeNode, NodeId, NodeKind,
+    NodeStatus, PatchOp, SourceId, TopicSlug, VaultPatch,
 };
 use ks_core::gate::{extract_anchor, normalized_excerpt_hash};
 use ks_core::llm::{CancelFlag, LlmError, LlmProvider, LlmRequest};
@@ -744,4 +744,54 @@ fn missing_vault_is_a_clear_error() {
     let error = VaultService::open(temp.vault_path()).err().expect("error");
     assert!(matches!(error, PipelineError::VaultNotFound { .. }));
     assert!(error.to_string().contains("vault not found"));
+}
+
+#[test]
+fn compile_repairs_llm_citation_hash_deterministically() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            let blocks = source_blocks(&req.user_prompt);
+            if blocks.is_empty() {
+                return Err(LlmError::InvalidOutput("no sources".to_owned()));
+            }
+            let ops = blocks
+                .iter()
+                .map(|(id, content)| {
+                    let mut node = node_for_source(id, content, None);
+                    node.citations[0].excerpt_hash = ExcerptHash::from_bytes(b"model-cannot-hash");
+                    PatchOp::CreateNode(node)
+                })
+                .collect();
+            Ok(serde_json::to_string(&VaultPatch {
+                batch_sources: blocks.iter().map(|(id, _)| id.clone()).collect(),
+                summary: "repair hash test".to_owned(),
+                ops,
+            })
+            .expect("serialize"))
+        }),
+    );
+    let source = "# 정책\n\n가용 재고만 예약한다.\n";
+    let record = service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: source.to_owned(),
+        })
+        .expect("ingest");
+    assert_eq!(record.id.as_str().len(), 64);
+    let compiled = service.vault_compile().expect("compile");
+    assert_eq!(compiled.batches[0].status, BatchStatus::Committed);
+    let nodes = service.vault().read_nodes().expect("read nodes");
+    assert_eq!(nodes.len(), 1);
+    let node = nodes.values().next().expect("node");
+    let extracted = service
+        .vault()
+        .read_source_extracted(&node.citations[0].source_id)
+        .expect("source");
+    let excerpt = extract_anchor(&extracted, &node.citations[0].anchor).expect("anchor");
+    assert_eq!(
+        node.citations[0].excerpt_hash,
+        normalized_excerpt_hash(&excerpt)
+    );
 }

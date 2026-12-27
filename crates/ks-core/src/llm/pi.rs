@@ -30,6 +30,7 @@ pub struct PiProvider {
     agent_dir: PathBuf,
     provider: String,
     binary: PathBuf,
+    isolated: bool,
 }
 
 impl PiProvider {
@@ -38,6 +39,7 @@ impl PiProvider {
             agent_dir: agent_dir.into(),
             provider: provider.into(),
             binary: locate_pi().unwrap_or_else(|| PathBuf::from("pi")),
+            isolated: true,
         }
     }
 
@@ -50,6 +52,33 @@ impl PiProvider {
             agent_dir: agent_dir.into(),
             provider: provider.into(),
             binary: binary.into(),
+            isolated: true,
+        }
+    }
+
+    /// Use a user-managed Pi profile (for example `~/.pi/agent`) so custom
+    /// providers configured in `models.json` are available. Dangerous Pi
+    /// resources are still disabled with `--no-extensions`, `--no-tools`,
+    /// `--no-mcp`, `--no-skills`, and related RPC flags.
+    pub fn from_user_profile(agent_dir: impl Into<PathBuf>, provider: impl Into<String>) -> Self {
+        Self {
+            agent_dir: agent_dir.into(),
+            provider: provider.into(),
+            binary: locate_pi().unwrap_or_else(|| PathBuf::from("pi")),
+            isolated: false,
+        }
+    }
+
+    pub fn from_user_profile_with_binary(
+        agent_dir: impl Into<PathBuf>,
+        provider: impl Into<String>,
+        binary: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            agent_dir: agent_dir.into(),
+            provider: provider.into(),
+            binary: binary.into(),
+            isolated: false,
         }
     }
 
@@ -62,6 +91,9 @@ impl PiProvider {
     }
 
     pub fn login_hint(&self) -> String {
+        if !self.isolated {
+            return format!("pi auth login {}", self.provider);
+        }
         let quoted = self.agent_dir.to_string_lossy().replace('\'', "'\"'\"'");
         format!("pi --agent-dir '{quoted}' auth login {}", self.provider)
     }
@@ -79,12 +111,14 @@ impl PiProvider {
                 self.agent_dir.display()
             )));
         }
-        for name in FORBIDDEN_PROFILE_ENTRIES {
-            if self.agent_dir.join(name).exists() {
-                return Err(LlmError::ProcessFailed(format!(
-                    "Pi profile {} contains user-managed resource {name}; use an empty app-owned profile",
-                    self.agent_dir.display()
-                )));
+        if self.isolated {
+            for name in FORBIDDEN_PROFILE_ENTRIES {
+                if self.agent_dir.join(name).exists() {
+                    return Err(LlmError::ProcessFailed(format!(
+                        "Pi profile {} contains user-managed resource {name}; use an empty app-owned profile or set pi_profile = \"user\"",
+                        self.agent_dir.display()
+                    )));
+                }
             }
         }
         Ok(())
@@ -166,11 +200,11 @@ impl PiProvider {
             .get("provider")
             .and_then(Value::as_str)
             .is_none_or(|value| value == self.provider);
-        let oauth_ok = data
+        let auth_ok = data
             .get("authType")
             .and_then(Value::as_str)
-            .is_none_or(|value| value == "oauth");
-        if output.status.success() && data["status"] == "ready" && provider_matches && oauth_ok {
+            .is_none_or(|value| value == "oauth" || value == "api_key");
+        if output.status.success() && data["status"] == "ready" && provider_matches && auth_ok {
             Ok(())
         } else {
             Err(LlmError::AuthRequired {

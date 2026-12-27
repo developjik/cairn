@@ -757,3 +757,24 @@ fn live_pi_smoke() {
         state["messageCount"]
     );
 }
+
+#[test]
+fn pi_api_key_user_profile_is_accepted_and_allows_models_json() {
+    let temp = TestDir::new();
+    let profile = temp.path.join("user-profile");
+    fs::create_dir_all(&profile).expect("create profile");
+    fs::write(profile.join("models.json"), "{\"providers\":{}}").expect("write models.json");
+    let stub = pi_stub(
+        &temp.path,
+        "1.12.0",
+        r#"{"status":"ready","provider":"openai-codex","authType":"api_key"}"#,
+        0,
+        "text",
+        None,
+    );
+    let provider = PiProvider::from_user_profile_with_binary(&profile, "openai-codex", stub);
+    let models = provider
+        .probe()
+        .expect("api_key auth and user profile should be accepted");
+    assert_eq!(models, vec!["gpt-4".to_owned(), "gpt-5".to_owned()]);
+}

@@ -41,7 +41,7 @@ ks ask --vaults personal,project "예약 규칙"
 ks --vault ~/knowledge-vault agent watch
 ```
 
-AI 어댑터는 `vault.toml`의 `[llm] primary_adapter`로 선택합니다. 기본값은 Pi RPC(`pi`)이며, 이미 로그인한 `claude`/`codex`/`gemini` 구독 CLI와 OpenAI 호환 HTTP, Ollama를 보조 어댑터로 지원합니다. Pi를 쓰려면 `pi auth login <provider>`로 먼저 로그인하세요.
+AI 어댑터는 `vault.toml`의 `[llm] primary_adapter`로 선택합니다. 기본값은 Pi RPC(`pi`)이며, 이미 로그인한 `claude`/`codex`/`gemini` 구독 CLI와 OpenAI 호환 HTTP, Ollama를 보조 어댑터로 지원합니다. Pi를 쓰려면 `pi auth login <provider>`로 먼저 로그인하세요. 별도 Vault 전용 격리 프로필이 기본값(`pi_profile = "isolated"`)이며, `~/.pi/agent`에 구성한 커스텀 제공자(예: OpenGateway)를 그대로 쓰려면 `provider`, `model`과 함께 `pi_profile = "user"`를 지정합니다.
 
 ## 검증
 

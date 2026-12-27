@@ -282,6 +282,9 @@ pub struct LlmConfig {
     pub provider: String,
     pub model: String,
     pub fallback_adapter: String,
+    /// `isolated` (default) uses a vault-local Pi profile; `user` uses the
+    /// user's `~/.pi/agent` profile; any other value is an explicit path.
+    pub pi_profile: String,
 }
 
 impl Default for LlmConfig {
@@ -291,6 +294,7 @@ impl Default for LlmConfig {
             provider: "openai-codex".to_owned(),
             model: String::new(),
             fallback_adapter: String::new(),
+            pi_profile: "isolated".to_owned(),
         }
     }
 }
