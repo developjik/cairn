@@ -1142,6 +1142,11 @@
     if (reason.includes('no read node citation')) return '읽은 노드 인용 없음';
     if (reason.includes('no lexical overlap')) return '인용한 노드 근거와 어휘 겹침 없음';
     if (reason.includes('hash') || reason.includes('excerpt')) return '인용한 원문 발췌 해시 불일치';
+    const semantic = reason.match(/^semantic (supported|contradicted|unclear):?\s*(.*)$/);
+    if (semantic) {
+      const label = semantic[1] === 'contradicted' ? '모순' : semantic[1] === 'unclear' ? '근거 불충분' : '지지됨';
+      return `의미 검증 ${label}: ${semantic[2] || semantic[1]}`;
+    }
     return reason;
   }
 
@@ -1154,12 +1159,15 @@
     body.innerHTML = renderMarkdown(result.answer_markdown || '');
     const verification = result.verification || [];
     const failedClaims = verification.filter((check) => !check.verified);
+    const semanticChecks = verification.filter((check) => check.semantic_verified === true || check.semantic_verified === false);
     const note = $('#answer-model-note');
     if (note) {
       const base = result.error
         ? `AI 오류 · ${result.error}`
         : result.trace?.answer_ai_used
-          ? 'AI 종합 · 문장 인용 검증'
+          ? semanticChecks.length
+            ? 'AI 종합 · 문장·의미 검증'
+            : 'AI 종합 · 문장 인용 검증'
           : '저장된 근거 요약';
       note.textContent = verification.length
         ? `${base} ${verification.length - failedClaims.length}/${verification.length}`

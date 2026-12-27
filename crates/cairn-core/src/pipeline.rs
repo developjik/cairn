@@ -522,6 +522,10 @@ pub struct ClaimCheck {
     pub cited_nodes: Vec<NodeId>,
     pub verified: bool,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub semantic_verified: Option<bool>,
+    #[serde(default)]
+    pub semantic_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1621,8 +1625,16 @@ impl VaultService {
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
                     let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
-                    let verification =
+                    let mut verification =
                         verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
+                    verify_answer_semantics(
+                        self.provider.as_ref(),
+                        self.model(),
+                        &mut verification,
+                        &read_nodes_vec,
+                        &evidence,
+                        &default_language,
+                    );
                     Ok(AskResult {
                         question: question.to_owned(),
                         answer_markdown: answer.answer_markdown,
@@ -2921,6 +2933,8 @@ fn verify_answer_claims(
                 cited_nodes,
                 verified: false,
                 reason: Some("no read node citation".to_owned()),
+                semantic_verified: None,
+                semantic_reason: None,
             });
             continue;
         }
@@ -2933,6 +2947,8 @@ fn verify_answer_claims(
                 cited_nodes,
                 verified: false,
                 reason: Some("cited source hash or excerpt mismatch".to_owned()),
+                semantic_verified: None,
+                semantic_reason: None,
             });
             continue;
         }
@@ -2952,9 +2968,162 @@ fn verify_answer_claims(
             } else {
                 Some("no lexical overlap with cited node evidence".to_owned())
             },
+            semantic_verified: None,
+            semantic_reason: None,
         });
     }
     checks
+}
+
+fn semantic_verification_indices(checks: &[ClaimCheck]) -> Vec<usize> {
+    checks
+        .iter()
+        .enumerate()
+        .filter(|(_, check)| {
+            !check.cited_nodes.is_empty()
+                && !check
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("hash"))
+        })
+        .map(|(index, _)| index)
+        .take(12)
+        .collect()
+}
+
+fn build_semantic_verify_request(
+    check: &ClaimCheck,
+    nodes: &[KnowledgeNode],
+    evidence: &[SourceEvidence],
+    default_language: &str,
+) -> Option<LlmRequest> {
+    let node_map: BTreeMap<&NodeId, &KnowledgeNode> =
+        nodes.iter().map(|node| (&node.id, node)).collect();
+    let mut evidence_text = String::new();
+    for node_id in &check.cited_nodes {
+        let Some(node) = node_map.get(node_id) else {
+            continue;
+        };
+        evidence_text.push_str(&format!(
+            "- node {} title: {}\n  summary: {}\n  body: {}\n",
+            node.id,
+            node.title,
+            node.summary,
+            node.body.chars().take(1000).collect::<String>()
+        ));
+        for citation in &node.citations {
+            for item in evidence {
+                if item.source_id == citation.source_id
+                    && item.anchor == citation.anchor
+                    && item.hash_ok
+                {
+                    evidence_text.push_str(&format!(
+                        "  source {} anchor {}: {}\n",
+                        item.source_id,
+                        item.anchor,
+                        item.excerpt.chars().take(700).collect::<String>()
+                    ));
+                }
+            }
+        }
+    }
+    if evidence_text.trim().is_empty() {
+        return None;
+    }
+    let user = format!(
+        "Claim: {}\n\nEvidence:\n{}\nDecide whether the evidence entails the claim. Use no outside knowledge.\nReturn only JSON: {{\"verdict\":\"supported\",\"reason\":\"short reason\"}}\nVerdict must be supported, contradicted, or unclear.\nWrite the reason in {}.",
+        check.sentence.trim(),
+        evidence_text,
+        language_name(default_language)
+    );
+    Some(LlmRequest {
+        system_prompt:
+            "You are a strict claim verifier. Return JSON only. Use no outside knowledge."
+                .to_owned(),
+        user_prompt: user,
+        json_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["verdict", "reason"],
+            "properties": {
+                "verdict": {"type": "string", "enum": ["supported", "contradicted", "unclear"]},
+                "reason": {"type": "string"}
+            }
+        })),
+        timeout: llm_timeout(),
+    })
+}
+
+fn semantic_verdict_from_value(value: &Value) -> Option<(String, String)> {
+    let object = if value.is_array() {
+        value.as_array()?.first()?
+    } else if let Some(checks) = value.get("checks").and_then(Value::as_array) {
+        checks.first()?
+    } else {
+        value
+    };
+    let verdict = object
+        .get("verdict")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(verdict.as_str(), "supported" | "contradicted" | "unclear") {
+        return None;
+    }
+    let reason = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Some((verdict, reason))
+}
+
+fn verify_answer_semantics(
+    provider: &dyn LlmProvider,
+    model: &str,
+    checks: &mut [ClaimCheck],
+    nodes: &[KnowledgeNode],
+    evidence: &[SourceEvidence],
+    default_language: &str,
+) {
+    let selected = semantic_verification_indices(checks);
+    for check_index in selected {
+        let Some(request) =
+            build_semantic_verify_request(&checks[check_index], nodes, evidence, default_language)
+        else {
+            continue;
+        };
+        let Ok(raw) = provider.complete(model, request, CancelFlag::default()) else {
+            continue;
+        };
+        let Ok(value) = extract_json(&raw) else {
+            continue;
+        };
+        let Some((verdict, reason)) = semantic_verdict_from_value(&value) else {
+            continue;
+        };
+        let check = &mut checks[check_index];
+        match verdict.as_str() {
+            "supported" => {
+                check.verified = true;
+                check.reason = None;
+                check.semantic_verified = Some(true);
+                check.semantic_reason = (!reason.is_empty()).then_some(reason);
+            }
+            "contradicted" | "unclear" => {
+                check.verified = false;
+                check.semantic_verified = Some(false);
+                let detail = if reason.is_empty() {
+                    verdict.clone()
+                } else {
+                    reason
+                };
+                check.semantic_reason = Some(detail.clone());
+                check.reason = Some(format!("semantic {verdict}: {detail}"));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn citations_for(vault_id: &str, nodes: &[KnowledgeNode], used_ids: &[NodeId]) -> Vec<AskCitation> {
@@ -3423,8 +3592,16 @@ pub fn vault_ask_multi(
                 let citations = multi_citations_for(&merged, &answer.used_nodes);
                 let flat_nodes: Vec<KnowledgeNode> =
                     merged.iter().map(|item| item.node.clone()).collect();
-                let verification =
+                let mut verification =
                     verify_answer_claims(&answer.answer_markdown, &flat_nodes, &evidence);
+                verify_answer_semantics(
+                    primary.provider.as_ref(),
+                    primary.model(),
+                    &mut verification,
+                    &flat_nodes,
+                    &evidence,
+                    &default_language,
+                );
                 Ok(AskResult {
                     question: question.to_owned(),
                     answer_markdown: answer.answer_markdown,

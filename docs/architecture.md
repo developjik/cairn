@@ -300,7 +300,8 @@ CREATE VIRTUAL TABLE nodes_fts_trigram USING fts5(
    - `used_nodes`: 실제 참고한 `NodeId` 목록
    - `gaps`: 저장소에 근거가 없어 답하지 못한 항목 목록
    - `trace`: 탐색한 `MAP.md` 주제, FTS 검색어, 선택한 노드 ID 순서 (시각 UI의 지식 지도 경로 하이라이트에 직접 사용)
-   - `verification`: 문장별 인용 노드·원문 발췌의 어휘 겹침과 발췌 해시 일치 검증 결과 (`ClaimCheck` 목록)
+   - `verification`: 문장별 인용 노드·원문 발췌의 어휘 겹침·해시 일치와 LLM 기반 의미 검증 결과 (`ClaimCheck` 목록)
+   - 답변 생성 후 같은 provider로 문장별 의미 검증을 추가 호출해 `supported`/`contradicted`/`unclear` 판정을 `verification[].semantic_verified`에 기록한다. 최대 12문장까지 검증한다.
 
 ## 7. 구독 요금제 우선 `LlmProvider` 설계
 
