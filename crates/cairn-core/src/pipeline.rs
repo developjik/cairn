@@ -48,6 +48,81 @@ fn llm_timeout() -> Duration {
         .map(Duration::from_secs)
         .unwrap_or(LLM_TIMEOUT)
 }
+
+fn normalized_language_code(language: &str) -> String {
+    language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("ko")
+        .to_owned()
+}
+
+fn language_name(language: &str) -> &'static str {
+    match normalized_language_code(language).as_str() {
+        "ko" => "Korean (한국어)",
+        "en" => "English",
+        "ja" => "Japanese (日本語)",
+        "zh" => "Chinese (中文)",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        _ => "the configured default language",
+    }
+}
+
+fn language_instruction(language: &str, field_scope: &str) -> String {
+    let code = normalized_language_code(language);
+    let name = language_name(language);
+    format!(
+        "Target output language: {name} ({code}). Write {field_scope} in {name}. This language requirement is mandatory and overrides the source or question language."
+    )
+}
+
+fn text_matches_language(text: &str, language: &str) -> bool {
+    match normalized_language_code(language).as_str() {
+        "ko" => text.chars().any(|ch| matches!(ch, '\u{AC00}'..='\u{D7A3}')),
+        "en" => text.chars().any(|ch| ch.is_ascii_alphabetic()),
+        _ => true,
+    }
+}
+
+fn validate_patch_language(patch: &VaultPatch, language: &str) -> Result<(), String> {
+    let code = normalized_language_code(language);
+    if !matches!(code.as_str(), "ko" | "en") {
+        return Ok(());
+    }
+    let mut offenders = Vec::new();
+    for op in &patch.ops {
+        let node = match op {
+            PatchOp::CreateNode(node) => Some(node),
+            PatchOp::UpdateNode { next, .. } => Some(next),
+            PatchOp::SupersedeNode { new_node, .. } => Some(new_node),
+            PatchOp::CreateConflict { .. } => None,
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        if !text_matches_language(&node.summary, language)
+            || !text_matches_language(&node.body, language)
+        {
+            offenders.push(node.id.as_str().to_owned());
+        }
+    }
+    if offenders.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "VaultPatch language does not match default_language={code}: nodes {}",
+            offenders.join(", ")
+        ))
+    }
+}
+
+fn answer_matches_language(answer_markdown: &str, language: &str) -> bool {
+    text_matches_language(answer_markdown, language)
+}
 const MAX_URL_BYTES: usize = 2_000_000;
 const LOW_INFO_HIT_COUNT: usize = 3;
 
@@ -966,8 +1041,9 @@ impl VaultService {
                 .map(|source_id| extracted.get(source_id).cloned().unwrap_or_default())
                 .collect();
             let context_limit = self.vault.config().budgets.compile_context_max_nodes;
+            let default_language = self.vault.config().default_language.clone();
             let context = compile_context(&self.vault, &texts, context_limit)?;
-            let request = build_compile_request(&records, &texts, &context);
+            let request = build_compile_request(&records, &texts, &context, &default_language);
             emit(CompileProgress {
                 stage: 2,
                 key: "ai_patch_generation",
@@ -1154,6 +1230,30 @@ impl VaultService {
             // still validated against the immutable source; the excerpt hash is
             // recomputed deterministically here before the strict commit gate.
             if let Err(message) = repair_llm_citation_hashes(&self.vault, &mut patch) {
+                mark_queue_failure(&mut queue, &batch_set, &message, true);
+                self.save_queue(&queue)?;
+                emit(CompileProgress {
+                    stage: 3,
+                    key: "commit_gate_validation",
+                    label: "커밋 게이트 검증",
+                    status: "error",
+                    message: message.clone(),
+                    data: serde_json::json!({
+                        "batch_index": batch_index,
+                        "total_batches": total_batches,
+                        "source_ids": batch,
+                    }),
+                });
+                outcomes.push(failed_outcome(
+                    batch_index,
+                    &batch,
+                    BatchStatus::Failed,
+                    message,
+                ));
+                continue;
+            }
+
+            if let Err(message) = validate_patch_language(&patch, &default_language) {
                 mark_queue_failure(&mut queue, &batch_set, &message, true);
                 self.save_queue(&queue)?;
                 emit(CompileProgress {
@@ -1489,13 +1589,29 @@ impl VaultService {
         }
 
         let evidence = collect_source_evidence(&self.vault, &vault_id, &read_nodes_vec);
-        let answer_request = build_answer_request(question, &read_nodes_vec, &evidence);
+        let default_language = self.vault.config().default_language.clone();
+        let answer_request =
+            build_answer_request(question, &read_nodes_vec, &evidence, &default_language);
         let model_result =
             self.provider
                 .complete(self.model(), answer_request, CancelFlag::default());
         match model_result {
             Ok(raw) => match parse_llm_answer(&raw, &read_ids) {
                 Ok(answer) => {
+                    if !answer_matches_language(&answer.answer_markdown, &default_language) {
+                        let message = format!(
+                            "answer language does not match default_language={}",
+                            normalized_language_code(&default_language)
+                        );
+                        return Ok(evidence_fallback(
+                            question,
+                            &read_nodes_vec,
+                            &vault_id,
+                            &vault_ids,
+                            trace,
+                            Some(message),
+                        ));
+                    }
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
                     let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
@@ -2087,6 +2203,28 @@ fn normalize_llm_patch_value(mut value: Value) -> Value {
     value
 }
 
+fn normalized_llm_topic_slug(raw: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
+            cleaned.push('-');
+        }
+    }
+    let cleaned = cleaned
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let candidate: String = cleaned.chars().take(120).collect();
+    if !candidate.is_empty() && TopicSlug::parse(&candidate).is_ok() {
+        return candidate;
+    }
+    let hash = crate::domain::sha256_hex(raw.trim().as_bytes());
+    format!("topic-{}", &hash[..8])
+}
+
 fn normalize_llm_node_value(
     node: &mut serde_json::Map<String, Value>,
     remap: &mut BTreeMap<String, String>,
@@ -2114,6 +2252,25 @@ fn normalize_llm_node_value(
     }
     if node.get("updated_at").is_none_or(Value::is_null) {
         node.insert("updated_at".to_owned(), serde_json::json!(now_unix()));
+    }
+    if let Some(Value::Array(topics)) = node.get_mut("topics") {
+        let mut normalized: Vec<Value> = Vec::new();
+        for topic in topics.iter() {
+            let Some(raw) = topic.as_str() else {
+                continue;
+            };
+            let slug = match TopicSlug::parse(raw.trim()) {
+                Ok(parsed) => parsed.as_str().to_owned(),
+                Err(_) => normalized_llm_topic_slug(raw),
+            };
+            let value = Value::String(slug);
+            if !normalized.contains(&value) {
+                normalized.push(value);
+            }
+        }
+        if !normalized.is_empty() {
+            *topics = normalized;
+        }
     }
     if let Some(Value::Array(citations)) = node.get_mut("citations") {
         for citation in citations {
@@ -2254,8 +2411,14 @@ fn build_compile_request(
     records: &[SourceRecord],
     texts: &[String],
     context: &[crate::domain::KnowledgeNode],
+    default_language: &str,
 ) -> LlmRequest {
     let mut user = String::new();
+    user.push_str(&language_instruction(
+        default_language,
+        "every title, summary, body, entities entry, and reason",
+    ));
+    user.push_str("\nThe topics array MUST contain only ASCII lowercase slugs such as blockchain-technology, even when the content language is Korean.\n\n");
     user.push_str("Compile the following new sources into an atomic VaultPatch.\n");
     user.push_str("Return only one JSON object matching VaultPatch.\n\n");
     user.push_str("Batch sources (must match batch_sources exactly):\n");
@@ -2517,8 +2680,14 @@ fn build_answer_request(
     question: &str,
     nodes: &[crate::domain::KnowledgeNode],
     evidence: &[SourceEvidence],
+    default_language: &str,
 ) -> LlmRequest {
     let mut user = String::new();
+    user.push_str(&language_instruction(
+        default_language,
+        "answer_markdown and gaps",
+    ));
+    user.push_str("\n\n");
     user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
     user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
     user.push_str("answer_markdown must be a string; used_nodes must be an array of node id strings (for example [\"01ABC...\"], never objects); gaps must be an array of plain strings; trace is a JSON object.\n");
@@ -3154,7 +3323,9 @@ pub fn vault_ask_multi(
 
     let primary = targets[0].1;
     let read_ids: Vec<NodeId> = merged.iter().map(|item| item.node.id.clone()).collect();
-    let answer_request = build_multi_answer_request(question, &merged, &evidence);
+    let default_language = primary.vault.config().default_language.clone();
+    let answer_request =
+        build_multi_answer_request(question, &merged, &evidence, &default_language);
     let model_result =
         primary
             .provider
@@ -3162,6 +3333,19 @@ pub fn vault_ask_multi(
     match model_result {
         Ok(raw) => match parse_llm_answer(&raw, &read_ids) {
             Ok(answer) => {
+                if !answer_matches_language(&answer.answer_markdown, &default_language) {
+                    let message = format!(
+                        "answer language does not match default_language={}",
+                        normalized_language_code(&default_language)
+                    );
+                    return Ok(multi_evidence_fallback(
+                        question,
+                        &merged,
+                        &vault_ids,
+                        trace,
+                        Some(message),
+                    ));
+                }
                 trace.answer_ai_used = true;
                 trace.used_nodes = answer.used_nodes.clone();
                 let citations = multi_citations_for(&merged, &answer.used_nodes);
@@ -3387,8 +3571,14 @@ fn build_multi_answer_request(
     question: &str,
     nodes: &[RetrievedNode],
     evidence: &[SourceEvidence],
+    default_language: &str,
 ) -> LlmRequest {
     let mut user = String::new();
+    user.push_str(&language_instruction(
+        default_language,
+        "answer_markdown and gaps",
+    ));
+    user.push_str("\n\n");
     user.push_str("Answer the question using only the provided node bodies and source excerpts.\n");
     user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
     user.push_str(
