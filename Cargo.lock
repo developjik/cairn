@@ -155,7 +155,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cairn-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cairn-core",
  "clap",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "kiwi-rs",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "cairn-core",
