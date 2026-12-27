@@ -729,8 +729,13 @@ pub fn sync(vault: &Vault) -> Result<SyncReport, GitError> {
                             }
                         }
                     }
-                    merge_map_conflicts(&mut resolved_map_conflicts, &unmerged);
-                    if !resolved_node_conflicts.is_empty() || !resolved_map_conflicts.is_empty() {
+                    let map_conflicts: Vec<String> = unmerged
+                        .iter()
+                        .filter(|path| is_map_markdown(path))
+                        .cloned()
+                        .collect();
+                    merge_map_conflicts(&mut resolved_map_conflicts, &map_conflicts);
+                    if !resolved_node_conflicts.is_empty() || !map_conflicts.is_empty() {
                         if let Err(error) = map_gen::rebuild_maps(vault) {
                             let _ = abort_rebase(root);
                             return Err(GitError::Map(error));

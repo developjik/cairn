@@ -718,6 +718,24 @@ fn verify_connection(conn: &Connection) -> Result<(), IndexError> {
 }
 
 fn initialize_connection(conn: &Connection) -> Result<(), IndexError> {
+    let existing: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'files'",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing > 0 {
+        let section_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN ('sections', 'sections_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if section_tables != 2 {
+            return Err(IndexError::Corrupt(
+                "index schema predates section tables".to_owned(),
+            ));
+        }
+    }
     conn.execute_batch(SCHEMA_SQL)?;
     let table_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master
@@ -1123,4 +1141,35 @@ fn serde_snake<T: Serialize>(value: &T) -> Result<String, IndexError> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| IndexError::Serialize(format!("expected a string, got {serialized}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SearchIndex, index_db_path};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn legacy_index_without_section_tables_is_rebuilt_on_open() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cairn-index-migration-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join(".cairn")).expect("create root");
+        let db_path = index_db_path(&root);
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE files (rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, kind TEXT NOT NULL);",
+        )
+        .expect("create legacy table");
+        drop(conn);
+
+        let opened = SearchIndex::open(&root).expect("legacy index is rebuilt");
+        assert_eq!(opened.node_count().expect("node count"), 0);
+        let _ = fs::remove_dir_all(root);
+    }
 }

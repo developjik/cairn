@@ -356,6 +356,7 @@ fn conflict_json_conflict_prefers_resolved_record() {
             .iter()
             .any(|path| path == rel)
     );
+    assert!(report.resolved_map_conflicts.is_empty());
     assert!(report.worktree_clean);
     let text = fs::read_to_string(&base_b).expect("read resolved conflict");
     assert!(text.contains("\"resolved_at\":20"), "resolved text: {text}");

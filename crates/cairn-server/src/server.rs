@@ -176,7 +176,8 @@ impl From<PipelineError> for ApiError {
                 git::GitError::NoRemote { .. }
                 | git::GitError::DirtyWorktree(_)
                 | git::GitError::NoCompileCommit
-                | git::GitError::RevertConflict { .. },
+                | git::GitError::RevertConflict { .. }
+                | git::GitError::MergeConflict { .. },
             ) => StatusCode::BAD_REQUEST,
             PipelineError::Llm(cairn_core::llm::LlmError::RateLimited { .. }) => {
                 StatusCode::TOO_MANY_REQUESTS
