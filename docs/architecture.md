@@ -300,6 +300,7 @@ CREATE VIRTUAL TABLE nodes_fts_trigram USING fts5(
    - `used_nodes`: 실제 참고한 `NodeId` 목록
    - `gaps`: 저장소에 근거가 없어 답하지 못한 항목 목록
    - `trace`: 탐색한 `MAP.md` 주제, FTS 검색어, 선택한 노드 ID 순서 (시각 UI의 지식 지도 경로 하이라이트에 직접 사용)
+   - `verification`: 문장별 인용 노드·원문 발췌의 어휘 겹침과 발췌 해시 일치 검증 결과 (`ClaimCheck` 목록)
 
 ## 7. 구독 요금제 우선 `LlmProvider` 설계
 
@@ -396,6 +397,7 @@ pub trait LlmProvider: Send + Sync {
 3. **근거 추적 질문(Ask)**.
    - 질문 실행 시 반환된 `trace`를 왼쪽 지식 지도 위에 경로 하이라이트로 표시한다.
    - 답변 안의 `[N:<id>]` 배지를 누르면 오른쪽 패널이 `GET /api/sources/:id/slice`를 호출해 원본 문맥을 하이라이트해 보여 준다.
+   - `verification`에서 실패한 문장은 "인용 근거가 약한 문장" 배너로 답변 아래에 표시한다.
    - `gaps`가 비어 있지 않으면 "저장소에서 확인되지 않은 내용" 배너를 답변 아래에 분리 표시한다.
 4. **모순과 건강 상태(Review & Health)**.
    - 열린 `ConflictRecord`를 좌우 비교 카드(주장 A + 출처 발췌 vs 주장 B + 출처 발췌)로 표시한다.

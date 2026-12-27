@@ -1127,6 +1127,14 @@
     }
   }
 
+  function claimReasonLabel(reason) {
+    if (!reason) return '검증 실패';
+    if (reason.includes('no read node citation')) return '읽은 노드 인용 없음';
+    if (reason.includes('no lexical overlap')) return '인용한 노드 근거와 어휘 겹침 없음';
+    if (reason.includes('hash') || reason.includes('excerpt')) return '인용한 원문 발췌 해시 불일치';
+    return reason;
+  }
+
   function renderAnswer(result) {
     const empty = $('#ask-empty');
     const card = $('#answer-card');
@@ -1141,10 +1149,10 @@
       const base = result.error
         ? `AI 오류 · ${result.error}`
         : result.trace?.answer_ai_used
-          ? 'AI 종합 · 원본 대조 완료'
+          ? 'AI 종합 · 문장 인용 검증'
           : '저장된 근거 요약';
       note.textContent = verification.length
-        ? `${base} · 문장 검증 ${verification.length - failedClaims.length}/${verification.length}`
+        ? `${base} ${verification.length - failedClaims.length}/${verification.length}`
         : base;
     }
     const claimBanner = $('#claim-check');
@@ -1153,7 +1161,7 @@
       if (failedClaims.length) {
         claimBanner.classList.remove('hidden');
         claimList.innerHTML = failedClaims
-          .map((check) => `<li>${esc(check.sentence)} <span class="muted small">(${esc(check.reason || '검증 실패')})</span></li>`)
+          .map((check) => `<li>${esc(check.sentence)} <span class="muted small">(${esc(claimReasonLabel(check.reason))})</span></li>`)
           .join('');
       } else {
         claimBanner.classList.add('hidden');

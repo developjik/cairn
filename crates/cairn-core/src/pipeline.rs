@@ -2450,6 +2450,7 @@ struct SourceEvidence {
     source_id: SourceId,
     anchor: String,
     excerpt: String,
+    hash_ok: bool,
 }
 
 fn collect_source_evidence(
@@ -2471,11 +2472,13 @@ fn collect_source_evidence(
             let Ok(excerpt) = gate::extract_anchor(&extracted, &citation.anchor) else {
                 continue;
             };
+            let hash_ok = gate::normalized_excerpt_hash(&excerpt) == citation.excerpt_hash;
             evidence.push(SourceEvidence {
                 vault_id: vault_id.to_owned(),
                 source_id: citation.source_id.clone(),
                 anchor: citation.anchor.clone(),
                 excerpt,
+                hash_ok,
             });
         }
     }
@@ -2649,16 +2652,31 @@ fn verify_answer_claims(
     nodes: &[KnowledgeNode],
     evidence: &[SourceEvidence],
 ) -> Vec<ClaimCheck> {
+    let enforce_evidence = !evidence.is_empty();
     let mut texts: BTreeMap<NodeId, String> = BTreeMap::new();
+    let mut invalid_nodes: BTreeSet<NodeId> = BTreeSet::new();
     for node in nodes {
         let mut text = format!("{} {} {}", node.title, node.summary, node.body);
-        for citation in &node.citations {
-            for item in evidence {
-                if item.source_id == citation.source_id {
-                    text.push(' ');
-                    text.push_str(&item.excerpt);
+        let mut node_valid = true;
+        if enforce_evidence {
+            if node.citations.is_empty() {
+                node_valid = false;
+            }
+            for citation in &node.citations {
+                let matched = evidence.iter().find(|item| {
+                    item.source_id == citation.source_id && item.anchor == citation.anchor
+                });
+                match matched {
+                    Some(item) if item.hash_ok => {
+                        text.push(' ');
+                        text.push_str(&item.excerpt);
+                    }
+                    Some(_) | None => node_valid = false,
                 }
             }
+        }
+        if !node_valid {
+            invalid_nodes.insert(node.id.clone());
         }
         texts.insert(node.id.clone(), text);
     }
@@ -2676,6 +2694,18 @@ fn verify_answer_claims(
                 cited_nodes,
                 verified: false,
                 reason: Some("no read node citation".to_owned()),
+            });
+            continue;
+        }
+        if cited_nodes
+            .iter()
+            .any(|node_id| invalid_nodes.contains(node_id))
+        {
+            checks.push(ClaimCheck {
+                sentence,
+                cited_nodes,
+                verified: false,
+                reason: Some("cited source hash or excerpt mismatch".to_owned()),
             });
             continue;
         }

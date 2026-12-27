@@ -1161,7 +1161,7 @@ fn ask_reports_claim_level_citation_verification() {
             Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
         }),
     );
-    service
+    let record = service
         .vault_ingest(&IngestInput::Text {
             name: "예약정책.md".to_owned(),
             text: "# 주문 부분 예약 정책\n\n가용 재고가 부족하면 가용 수량만큼 먼저 예약합니다.\n"
@@ -1194,5 +1194,24 @@ fn ask_reports_claim_level_citation_verification() {
             .contains("lexical overlap"),
         "reason: {:?}",
         rejected.reason
+    );
+
+    // Tampering with the cited source excerpt must fail answer verification too.
+    let extracted_path = service.vault().source_extracted_path(&record.id);
+    let extracted = fs::read_to_string(&extracted_path).expect("read extracted");
+    fs::write(
+        &extracted_path,
+        extracted.replacen("가용 재고", "변조 재고", 1),
+    )
+    .expect("tamper extracted");
+    let tampered = service
+        .vault_ask("주문 부분 예약 정책은 무엇인가?")
+        .expect("ask tampered");
+    assert!(
+        tampered.verification.iter().any(|check| {
+            !check.verified && check.reason.as_deref().unwrap_or("").contains("hash")
+        }),
+        "verification: {:?}",
+        tampered.verification
     );
 }
