@@ -2846,6 +2846,9 @@ fn build_answer_request(
     user.push_str(
         "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
     );
+    user.push_str(
+        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. A badge on an introductory sentence does not cover the following list items. Attach an appropriate badge to list introductions and summary sentences too; do not leave any standalone sentence unbadged.\n",
+    );
     user.push_str("Put items you cannot verify from the provided evidence in gaps.\n\n");
     user.push_str(&format!("Question: {question}\n\n"));
     user.push_str("Nodes:\n");
@@ -3977,6 +3980,9 @@ fn build_multi_answer_request(
     user.push_str("Return only JSON with fields answer_markdown, used_nodes, gaps, trace.\n");
     user.push_str(
         "Every factual claim in answer_markdown must carry a badge like [1:<node_id>].\n",
+    );
+    user.push_str(
+        "Every list item, bullet, table row, and sentence with a factual claim must carry its own badge. A badge on an introductory sentence does not cover the following list items. Attach an appropriate badge to list introductions and summary sentences too; do not leave any standalone sentence unbadged.\n",
     );
     user.push_str(
         "Nodes come from multiple vaults; keep their vault_id attribution in the answer.\n",
