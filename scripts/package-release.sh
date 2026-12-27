@@ -8,7 +8,7 @@ set -eu
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_DIR"
 
-VERSION=${VERSION:-0.6.0}
+VERSION=${VERSION:-0.6.1}
 DIST="$REPO_DIR/dist"
 STAGE="$DIST/stage"
 APP="$STAGE/Cairn.app"

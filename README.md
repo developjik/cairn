@@ -38,7 +38,7 @@ Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 �
 
 ### 1. 앱 다운로드
 
-1. [최신 배포판 Releases](https://github.com/developjik/cairn/releases/latest)에서 **`Cairn-0.6.0-macos-universal.zip`**을 받습니다.
+1. [최신 배포판 Releases](https://github.com/developjik/cairn/releases/latest)에서 **`Cairn-0.6.1-macos-universal.zip`**을 받습니다.
 2. 압축을 풀고 **`Cairn.app`**을 **응용 프로그램(Applications)** 폴더로 옮깁니다.
 3. 처음 열 때는 앱을 우클릭 → **열기**를 한 번 선택합니다. (인터넷에서 받은 앱 확인 절차)
 4. 그러면 아래 위치에 보관함이 자동으로 만들어지고 브라우저 UI가 열리며, 첫 실행 AI 설정 마법사가 표시됩니다. 설정을 저장한 뒤 앱을 다시 시작하면 적용됩니다.
@@ -49,7 +49,7 @@ Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 �
 
 > 두 번째 실행부터는 앱 아이콘을 더블클릭만 하면 됩니다.
 
-터미널에서만 쓰고 싶다면 Releases의 `cairn-0.6.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다. Linux x86_64와 Windows x86_64용 CLI/서버 아카이브도 Releases에 함께 올라갑니다.
+터미널에서만 쓰고 싶다면 Releases의 `cairn-0.6.1-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다. Linux x86_64와 Windows x86_64용 CLI/서버 아카이브도 Releases에 함께 올라갑니다.
 
 ### 2. AI 설정 (처음 한 번만)
 
