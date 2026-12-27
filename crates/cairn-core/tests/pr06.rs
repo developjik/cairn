@@ -1191,6 +1191,69 @@ fn compile_rejects_nodes_that_do_not_match_default_language() {
 }
 
 #[test]
+fn ask_retries_once_when_answer_is_missing_citation_badges() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            if req
+                .user_prompt
+                .contains("Compile the following new sources")
+            {
+                return patch_for_prompt(req);
+            }
+            if req
+                .user_prompt
+                .contains("Return only JSON: {\"topic_maps\"")
+            {
+                return Ok("{\"topic_maps\":[],\"queries\":[]}".to_owned());
+            }
+            if req.user_prompt.contains("Previous answer:") {
+                let node_id =
+                    first_node_id_from_prompt(&req.user_prompt).expect("node id in repair prompt");
+                return Ok(serde_json::json!({
+                    "answer_markdown": format!("가용 재고만 예약합니다. [1:{node_id}]"),
+                    "used_nodes": [node_id.as_str()],
+                    "gaps": [],
+                    "trace": {}
+                })
+                .to_string());
+            }
+            if req.user_prompt.contains("answer_markdown") {
+                let node_id =
+                    first_node_id_from_prompt(&req.user_prompt).expect("node id in prompt");
+                return Ok(serde_json::json!({
+                    "answer_markdown": "가용 재고만 예약합니다.",
+                    "used_nodes": [node_id.as_str()],
+                    "gaps": [],
+                    "trace": {}
+                })
+                .to_string());
+            }
+            if req.system_prompt.contains("strict claim verifier") {
+                return Ok(serde_json::json!({
+                    "verdict": "supported",
+                    "reason": "근거가 문장을 뒷받침합니다."
+                })
+                .to_string());
+            }
+            Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n가용 재고만 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let answer = service.vault_ask("정책은 무엇인가?").expect("ask");
+    assert!(answer.answer_markdown.contains("[1:"));
+    assert_eq!(answer.verification.len(), 1);
+    assert!(answer.verification[0].verified, "{:?}", answer.verification);
+}
+
+#[test]
 fn ask_semantic_verification_overrides_lexical_check() {
     let temp = TestDir::new();
     let service = open_service(

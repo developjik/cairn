@@ -1653,11 +1653,39 @@ impl VaultService {
                             Some(message),
                         ));
                     }
+                    let mut answer = answer;
+                    let mut verification =
+                        verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
+                    if missing_citation_count(&verification) > 0 {
+                        let repair = build_answer_citation_repair_request(
+                            question,
+                            &read_nodes_vec,
+                            &evidence,
+                            &answer.answer_markdown,
+                            &default_language,
+                        );
+                        if let Ok(raw) =
+                            self.provider
+                                .complete(self.model(), repair, CancelFlag::default())
+                            && let Ok(retry) = parse_llm_answer(&raw, &read_ids)
+                            && answer_matches_language(&retry.answer_markdown, &default_language)
+                        {
+                            let retry_verification = verify_answer_claims(
+                                &retry.answer_markdown,
+                                &read_nodes_vec,
+                                &evidence,
+                            );
+                            if missing_citation_count(&retry_verification)
+                                < missing_citation_count(&verification)
+                            {
+                                answer = retry;
+                                verification = retry_verification;
+                            }
+                        }
+                    }
                     trace.answer_ai_used = true;
                     trace.used_nodes = answer.used_nodes.clone();
                     let citations = citations_for(&vault_id, &read_nodes_vec, &answer.used_nodes);
-                    let mut verification =
-                        verify_answer_claims(&answer.answer_markdown, &read_nodes_vec, &evidence);
                     verify_answer_semantics(
                         self.provider.as_ref(),
                         self.model(),
@@ -2826,6 +2854,43 @@ fn collect_source_evidence(
     evidence
 }
 
+fn missing_citation_count(checks: &[ClaimCheck]) -> usize {
+    checks
+        .iter()
+        .filter(|check| check.reason.as_deref() == Some("no read node citation"))
+        .count()
+}
+
+fn build_answer_citation_repair_request(
+    question: &str,
+    nodes: &[crate::domain::KnowledgeNode],
+    evidence: &[SourceEvidence],
+    previous_answer: &str,
+    default_language: &str,
+) -> LlmRequest {
+    let mut request = build_answer_request(question, nodes, evidence, default_language);
+    request.user_prompt.push_str(
+        "\n\nYour previous answer below has sentences or list items without citation badges. Return a corrected JSON answer with an appropriate [N:<node_id>] badge on every sentence, list item, introductory sentence, and summary sentence. Do not add new facts.\n\nPrevious answer:\n",
+    );
+    request.user_prompt.push_str(previous_answer);
+    request
+}
+
+fn build_multi_answer_citation_repair_request(
+    question: &str,
+    nodes: &[RetrievedNode],
+    evidence: &[SourceEvidence],
+    previous_answer: &str,
+    default_language: &str,
+) -> LlmRequest {
+    let mut request = build_multi_answer_request(question, nodes, evidence, default_language);
+    request.user_prompt.push_str(
+        "\n\nYour previous answer below has sentences or list items without citation badges. Return a corrected JSON answer with an appropriate [N:<node_id>] badge on every sentence, list item, introductory sentence, and summary sentence. Do not add new facts.\n\nPrevious answer:\n",
+    );
+    request.user_prompt.push_str(previous_answer);
+    request
+}
+
 fn build_answer_request(
     question: &str,
     nodes: &[crate::domain::KnowledgeNode],
@@ -3722,13 +3787,39 @@ pub fn vault_ask_multi(
                         Some(message),
                     ));
                 }
-                trace.answer_ai_used = true;
-                trace.used_nodes = answer.used_nodes.clone();
-                let citations = multi_citations_for(&merged, &answer.used_nodes);
+                let mut answer = answer;
                 let flat_nodes: Vec<KnowledgeNode> =
                     merged.iter().map(|item| item.node.clone()).collect();
                 let mut verification =
                     verify_answer_claims(&answer.answer_markdown, &flat_nodes, &evidence);
+                if missing_citation_count(&verification) > 0 {
+                    let repair = build_multi_answer_citation_repair_request(
+                        question,
+                        &merged,
+                        &evidence,
+                        &answer.answer_markdown,
+                        &default_language,
+                    );
+                    if let Ok(raw) =
+                        primary
+                            .provider
+                            .complete(primary.model(), repair, CancelFlag::default())
+                        && let Ok(retry) = parse_llm_answer(&raw, &read_ids)
+                        && answer_matches_language(&retry.answer_markdown, &default_language)
+                    {
+                        let retry_verification =
+                            verify_answer_claims(&retry.answer_markdown, &flat_nodes, &evidence);
+                        if missing_citation_count(&retry_verification)
+                            < missing_citation_count(&verification)
+                        {
+                            answer = retry;
+                            verification = retry_verification;
+                        }
+                    }
+                }
+                trace.answer_ai_used = true;
+                trace.used_nodes = answer.used_nodes.clone();
+                let citations = multi_citations_for(&merged, &answer.used_nodes);
                 verify_answer_semantics(
                     primary.provider.as_ref(),
                     primary.model(),
