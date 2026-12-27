@@ -697,6 +697,7 @@ fn http_ollama_mock_request_response() {
     assert!(raw.starts_with("POST /api/chat HTTP/1.1"), "{raw}");
     assert!(raw.contains("\"model\":\"llama3\""), "{raw}");
     assert!(raw.contains("\"stream\":false"), "{raw}");
+    assert!(raw.contains("\"think\":false"), "{raw}");
     assert!(raw.contains("\"role\":\"system\""), "{raw}");
     assert!(raw.contains("\"role\":\"user\""), "{raw}");
 }

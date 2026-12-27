@@ -103,7 +103,7 @@ model = "사용할-모델-이름"
 fallback_adapter = ""
 ```
 
-API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`로 전달합니다. 로컬 Ollama는 `primary_adapter = "ollama"`로 쓸 수 있습니다. `fallback_adapter`를 설정하면 1차 어댑터가 인증 오류나 실행 오류로 실패할 때 대체 어댑터로 자동 재시도합니다.
+API 주소와 키는 환경 변수 `CAIRN_HTTP_BASE_URL`, `CAIRN_HTTP_API_KEY`로 전달합니다. 로컬 Ollama는 `primary_adapter = "ollama"`로 쓸 수 있습니다. Ollama 호출은 구조화 응답 안정성을 위해 thinking을 끄고(`think: false`) 요청하며, 긴 응답이 필요하면 `CAIRN_LLM_TIMEOUT_SECS`로 제한 시간을 늘릴 수 있습니다. `fallback_adapter`를 설정하면 1차 어댑터가 인증 오류나 실행 오류로 실패할 때 대체 어댑터로 자동 재시도합니다.
 
 ### 선택: PDF·Word 문서 넣기
 

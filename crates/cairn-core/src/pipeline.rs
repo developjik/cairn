@@ -39,6 +39,15 @@ const ROUTE_MAP_LIMIT: usize = 3;
 const ROUTE_QUERY_LIMIT: usize = 4;
 const FALLBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const LLM_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn llm_timeout() -> Duration {
+    std::env::var("CAIRN_LLM_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(LLM_TIMEOUT)
+}
 const MAX_URL_BYTES: usize = 2_000_000;
 const LOW_INFO_HIT_COUNT: usize = 3;
 
@@ -2315,7 +2324,7 @@ non-empty lines that support the claim. Never invent citations or ids."#;
             "type": "object",
             "required": ["batch_sources", "summary", "ops"]
         })),
-        timeout: LLM_TIMEOUT,
+        timeout: llm_timeout(),
     }
 }
 
@@ -2460,7 +2469,7 @@ fn build_route_request(
                 "queries": {"type": "array", "items": {"type": "string"}}
             }
         })),
-        timeout: LLM_TIMEOUT,
+        timeout: llm_timeout(),
     }
 }
 
@@ -2561,7 +2570,7 @@ fn build_answer_request(
                 "trace": {"type": "object"}
             }
         })),
-        timeout: LLM_TIMEOUT,
+        timeout: llm_timeout(),
     }
 }
 
@@ -3436,7 +3445,7 @@ fn build_multi_answer_request(
                 "trace": {"type": "object"}
             }
         })),
-        timeout: LLM_TIMEOUT,
+        timeout: llm_timeout(),
     }
 }
 

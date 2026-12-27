@@ -237,6 +237,7 @@ impl LlmProvider for Ollama {
             "model": model,
             "messages": messages,
             "stream": false,
+            "think": false,
             "options": {"temperature": 0},
         });
         if let Some(schema) = req.json_schema {
