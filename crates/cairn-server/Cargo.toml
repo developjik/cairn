@@ -1,12 +1,16 @@
 [package]
-name = "cairn-app"
+name = "cairn-server"
 version = "0.2.0"
 edition = "2024"
 publish = false
 
 [[bin]]
-name = "cairn"
+name = "cairnd"
 path = "src/main.rs"
+
+[lib]
+name = "cairn_server"
+path = "src/lib.rs"
 
 [dependencies]
 cairn-core = { path = "../cairn-core" }

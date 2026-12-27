@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,7 +22,7 @@ impl TestDir {
             .as_nanos();
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cairn-app-pr08-{}-{nanos}-{sequence}",
+            "cairn-cli-pr08-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create temp dir");
@@ -43,6 +45,7 @@ impl Drop for TestDir {
 }
 
 fn run_ks(args: &[&str], config_dir: &Path) -> Output {
+    common::ensure_cairnd();
     Command::new(env!("CARGO_BIN_EXE_cairn"))
         .args(args)
         .env("CAIRN_CONFIG_DIR", config_dir)
@@ -97,6 +100,7 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(selector: &str, extra_args: &[&str], config_dir: &Path) -> Self {
+        common::ensure_cairnd();
         let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
             .args(["mcp", "--vault", selector])
             .args(extra_args)
@@ -308,6 +312,7 @@ fn mcp_supports_content_length_framing() {
     let vault = temp.vault_path("vault");
     init_vault(&temp, &vault);
 
+    common::ensure_cairnd();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
         .args(["mcp", "--vault", vault.to_str().expect("utf8 vault")])
         .env("CAIRN_CONFIG_DIR", temp.config_dir())
@@ -492,6 +497,29 @@ fn mcp_resolves_multi_vault_registry_ids_and_permissions() {
     let registered_a = json_output(&register_a);
     assert_eq!(registered_a["id"], "personal");
     assert_eq!(registered_a["permission"], "read_only");
+    let blocked_doc = temp.path.join("blocked.md");
+    fs::write(&blocked_doc, "# 차단 문서\n\n읽기 전용 Vault 쓰기 시도.\n")
+        .expect("write blocked doc");
+    let blocked_add = run_ks(
+        &[
+            "add",
+            blocked_doc.to_str().expect("utf8 blocked doc"),
+            "--vault",
+            vault_a.to_str().expect("utf8 vault a"),
+            "--json",
+        ],
+        &config_dir,
+    );
+    assert!(!blocked_add.status.success(), "read-only add must fail");
+    let blocked_json: Value =
+        serde_json::from_slice(&blocked_add.stdout).expect("blocked error json");
+    assert!(
+        blocked_json["error"]
+            .as_str()
+            .expect("error message")
+            .contains("read-only"),
+        "blocked error: {blocked_json}"
+    );
     let register_b = run_ks(
         &[
             "vaults",
@@ -564,6 +592,7 @@ fn mcp_resolves_multi_vault_registry_ids_and_permissions() {
     let output = personal_by_path.finish();
     assert!(output.status.success());
 
+    common::ensure_cairnd();
     let unknown_id = Command::new(env!("CARGO_BIN_EXE_cairn"))
         .args(["mcp", "--vault", "missing"])
         .env("CAIRN_CONFIG_DIR", &config_dir)

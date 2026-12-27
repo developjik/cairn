@@ -682,3 +682,92 @@ fn agent_lock_is_exclusive_and_removed_on_release() {
     drop(again);
     assert!(!lock_path.exists());
 }
+
+#[test]
+fn agent_lock_recovers_stale_lock_file() {
+    let temp = TestDir::new();
+    let vault_root = temp.vault_path();
+    let lock_dir = vault_root.join(".cairn");
+    fs::create_dir_all(&lock_dir).expect("create .cairn");
+    fs::write(
+        lock_dir.join("agent.lock"),
+        "pid=4294967295\nstarted_at=1\n",
+    )
+    .expect("write stale lock");
+    let lock = AgentLock::acquire(&vault_root).expect("stale lock must be recovered");
+    let content = fs::read_to_string(lock.path()).expect("read lock");
+    assert!(content.contains(&format!("pid={}", std::process::id())));
+    drop(lock);
+    assert!(!lock_dir.join("agent.lock").exists());
+}
+
+#[test]
+fn watcher_rejects_vault_root_as_watch_dir() {
+    let temp = TestDir::new();
+    let vault_root = temp.vault_path();
+    let provider = MockLlm::new(full_responder);
+    let vault = Vault::init(&vault_root, "root-watch-vault").expect("init vault");
+    let service = VaultService::with_provider(vault, Box::new(provider));
+    let options = WatchOptions {
+        watch_dir: Some(vault_root.clone()),
+        interval_ms: 20,
+        debounce_ms: 40,
+        backoff_base_ms: 20,
+        backoff_max_ms: 100,
+        health_interval_ms: 10_000,
+    };
+    let error = run_agent(&service, &options, CancelFlag::default())
+        .expect_err("vault root must not be watched");
+    assert!(matches!(error, AgentError::InvalidWatchDir { .. }));
+    assert!(!vault_root.join(".cairn").join("agent.lock").exists());
+}
+
+#[test]
+fn watcher_compiles_pending_queue_on_startup() {
+    let temp = TestDir::new();
+    let vault_root = temp.vault_path();
+    let provider = MockLlm::new(full_responder);
+    let vault = Vault::init(&vault_root, "pending-vault").expect("init vault");
+    let service = VaultService::with_provider(vault, Box::new(provider));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "pending.md".to_owned(),
+            text: "# 대기 문서\n\n시작 시 컴파일되어야 한다.\n".to_owned(),
+        })
+        .expect("ingest pending source");
+    assert_eq!(service.vault_status().expect("status").pending_queue, 1);
+    let watch_dir = temp.path.join("watch");
+    fs::create_dir_all(&watch_dir).expect("create watch dir");
+    let options = WatchOptions {
+        watch_dir: Some(watch_dir),
+        interval_ms: 20,
+        debounce_ms: 40,
+        backoff_base_ms: 20,
+        backoff_max_ms: 100,
+        health_interval_ms: 10_000,
+    };
+    let cancel = CancelFlag::default();
+    let cancel_thread = cancel.clone();
+    let handle = thread::spawn(move || run_agent(&service, &options, cancel_thread));
+    assert!(
+        wait_until(Duration::from_secs(3), || count_nodes(&vault_root) == 1),
+        "pending source should compile on startup"
+    );
+    cancel.store(true, Ordering::Relaxed);
+    let report = handle.join().expect("join agent").expect("agent ok");
+    assert_eq!(report.sources_ingested, 0);
+    assert_eq!(report.batches_compiled, 1);
+    assert_eq!(service_pending(&vault_root), 0);
+}
+
+fn service_pending(vault_root: &std::path::Path) -> usize {
+    let queue_path = vault_root.join(".cairn").join("queue.json");
+    let Ok(text) = fs::read_to_string(queue_path) else {
+        return 0;
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).expect("queue json");
+    value["entries"]
+        .as_array()
+        .map(|items| items.len())
+        .unwrap_or(0)
+}

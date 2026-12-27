@@ -30,6 +30,8 @@ pub enum AgentError {
     Git(GitError),
     Io { path: PathBuf, source: io::Error },
     Locked { path: PathBuf },
+    ReadOnly { path: PathBuf },
+    InvalidWatchDir { path: PathBuf },
 }
 
 impl fmt::Display for AgentError {
@@ -47,6 +49,16 @@ impl fmt::Display for AgentError {
                 "another agent is already running for this vault (lock {})",
                 path.display()
             ),
+            Self::ReadOnly { path } => write!(
+                f,
+                "vault {} is registered read-only; the agent cannot write",
+                path.display()
+            ),
+            Self::InvalidWatchDir { path } => write!(
+                f,
+                "watch directory {} overlaps vault internals; use inbox or an external folder",
+                path.display()
+            ),
         }
     }
 }
@@ -59,7 +71,7 @@ impl std::error::Error for AgentError {
             Self::Map(error) => Some(error),
             Self::Git(error) => Some(error),
             Self::Io { source, .. } => Some(source),
-            Self::Locked { .. } => None,
+            Self::Locked { .. } | Self::ReadOnly { .. } | Self::InvalidWatchDir { .. } => None,
         }
     }
 }
@@ -123,26 +135,72 @@ impl AgentLock {
         let directory = vault_root.join(".cairn");
         fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
         let path = directory.join(LOCK_FILE_NAME);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(
-                    file,
-                    "pid={}\nstarted_at={}",
-                    std::process::id(),
-                    now_unix()
-                );
-                Ok(Self { path })
+        for attempt in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(
+                        file,
+                        "pid={}\nstarted_at={}",
+                        std::process::id(),
+                        now_unix()
+                    );
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && lock_file_is_stale(&path) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    return Err(AgentError::Locked { path });
+                }
+                Err(error) => return Err(io_error(&path, error)),
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(AgentError::Locked { path })
-            }
-            Err(error) => Err(io_error(&path, error)),
         }
+        Err(AgentError::Locked { path })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn lock_file_is_stale(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let pid = text
+        .lines()
+        .find_map(|line| line.strip_prefix("pid="))
+        .and_then(|value| value.trim().parse::<u32>().ok());
+    match pid {
+        Some(pid) => !process_is_alive(pid),
+        None => false,
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/NH"])
+        .output()
+        .ok()
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_alive(_pid: u32) -> bool {
+    true
 }
 
 impl Drop for AgentLock {
@@ -285,6 +343,33 @@ fn same_directory(left: &Path, right: &Path) -> bool {
         _ => left == right,
     }
 }
+fn validate_watch_dir(vault_root: &Path, watch_dir: &Path) -> Result<(), AgentError> {
+    if same_directory(watch_dir, vault_root) {
+        return Err(AgentError::InvalidWatchDir {
+            path: watch_dir.to_path_buf(),
+        });
+    }
+    let root = vault_root
+        .canonicalize()
+        .unwrap_or_else(|_| vault_root.to_path_buf());
+    let watch = watch_dir
+        .canonicalize()
+        .unwrap_or_else(|_| watch_dir.to_path_buf());
+    if let Ok(relative) = watch.strip_prefix(&root)
+        && let Some(component) = relative.components().next()
+    {
+        let name = component.as_os_str().to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            "sources" | "nodes" | "maps" | "conflicts" | ".cairn" | ".git"
+        ) {
+            return Err(AgentError::InvalidWatchDir {
+                path: watch_dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -336,10 +421,17 @@ pub fn run_agent(
     options: &WatchOptions,
     cancel: CancelFlag,
 ) -> Result<AgentReport, AgentError> {
-    let lock = AgentLock::acquire(service.vault().root())?;
+    let vault_root = service.vault().root();
+    if crate::registry::Registry::path_is_read_only(vault_root) {
+        return Err(AgentError::ReadOnly {
+            path: vault_root.to_path_buf(),
+        });
+    }
+    let lock = AgentLock::acquire(vault_root)?;
     let watch_dir = resolve_watch_dir(service, options);
     fs::create_dir_all(&watch_dir).map_err(|error| io_error(&watch_dir, error))?;
-    let inbox_dir = service.vault().root().join("inbox");
+    validate_watch_dir(vault_root, &watch_dir)?;
+    let inbox_dir = vault_root.join("inbox");
     let consume_ingested = same_directory(&watch_dir, &inbox_dir);
 
     let interval = Duration::from_millis(options.interval_ms.max(1));
@@ -353,6 +445,10 @@ pub fn run_agent(
     let mut last_activity: Option<Instant> = None;
     let mut retry_at: Option<Instant> = None;
     let mut last_health: Option<Instant> = None;
+
+    if !is_cancelled(&cancel) && service.vault_status()?.pending_queue > 0 && retry_at.is_none() {
+        compile_now(service, &cancel, &mut report, &mut backoff, &mut retry_at)?;
+    }
 
     while !is_cancelled(&cancel) {
         let now = Instant::now();
@@ -519,6 +615,7 @@ fn sleep_interruptible(duration: Duration, cancel: &CancelFlag) {
 /// already split by `map_gen` report `maps_split = true`.
 pub fn check_health(service: &VaultService) -> Result<AgentHealth, AgentError> {
     let vault = service.vault();
+    let _lock = vault.lock_writes()?;
     let vault_id = vault.config().vault_id.clone();
     let nodes = vault.read_nodes()?;
     let today = today_ymd();
@@ -556,10 +653,12 @@ pub fn check_health(service: &VaultService) -> Result<AgentHealth, AgentError> {
         node_healths.push(item);
     }
 
+    let read_only = crate::registry::Registry::path_is_read_only(vault.root());
     let map_exists = vault.maps_dir().join("MAP.md").is_file();
     let (maps_rebuilt, maps_split) = if has_visible_nodes || map_exists {
         match map_gen::validate_maps(vault) {
             Ok(report) => (false, report.split),
+            Err(_) if read_only => (false, false),
             Err(_) => {
                 let report = map_gen::rebuild_maps(vault)?;
                 if vault.config().git.auto_commit {

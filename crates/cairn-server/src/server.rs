@@ -15,12 +15,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cairn_core::SearchHit;
+use cairn_core::agent::{AgentHealth, check_health};
 use cairn_core::domain::{EdgeRel, KnowledgeNode, NodeId, NodeStatus, SourceRecord};
 use cairn_core::git;
 use cairn_core::pipeline::{
-    AskResult, CompileResult, ConflictResolutionChoice, ConflictsReport, IngestInput, MapView,
-    PipelineError, ResolveConflictResult, StaleNode, StatusReport, VaultService,
+    AskResult, CompileResult, ConflictResolutionChoice, ConflictsReport, IngestInput, LintReport,
+    MapView, PipelineError, ResolveConflictResult, StaleNode, StatusReport, VaultService,
+    vault_ask_multi, vault_ask_registry, vault_search_readonly,
 };
+use cairn_core::registry::Registry;
 use futures_util::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -258,13 +261,16 @@ struct IngestJson {
     text: Option<String>,
     name: Option<String>,
     url: Option<String>,
-    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AskRequest {
     #[serde(alias = "q", alias = "question")]
     question: String,
+    #[serde(default)]
+    vaults: Vec<String>,
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -352,6 +358,30 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "x-frame-options",
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let header_ok = request
         .headers()
@@ -387,10 +417,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/conflicts/{id}/resolve", post(post_resolve_conflict))
         .route("/api/sync", post(post_sync))
         .route("/api/status", get(get_status))
+        .route("/api/lint", get(get_lint))
+        .route("/api/health", get(get_health))
         .route("/api/revert", post(post_revert))
         .route("/api/events", get(get_events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -651,6 +684,19 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
     Ok(Json(response))
 }
 
+async fn get_health(State(state): State<AppState>) -> Result<Json<AgentHealth>, ApiError> {
+    let health = run_blocking(&state, |service| {
+        check_health(service).map_err(|error| PipelineError::InvalidArgument(error.to_string()))
+    })
+    .await?;
+    Ok(Json(health))
+}
+
+async fn get_lint(State(state): State<AppState>) -> Result<Json<LintReport>, ApiError> {
+    let report = run_blocking(&state, |service| service.vault_lint()).await?;
+    Ok(Json(report))
+}
+
 async fn post_ingest(
     State(state): State<AppState>,
     request: Request,
@@ -674,7 +720,7 @@ async fn post_ingest(
     };
     if inputs.is_empty() {
         return Err(ApiError::bad_request(
-            "ingest requires text, url, path, or an uploaded file",
+            "ingest requires text, url, or an uploaded file",
         ));
     }
 
@@ -734,7 +780,6 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
     let mut text: Option<String> = None;
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
-    let mut path: Option<String> = None;
     loop {
         let field = multipart
             .next_field()
@@ -772,11 +817,6 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
                 Some(field.text().await.map_err(|error| {
                     ApiError::bad_request(format!("invalid url field: {error}"))
                 })?);
-        } else if field_name == "path" {
-            path =
-                Some(field.text().await.map_err(|error| {
-                    ApiError::bad_request(format!("invalid path field: {error}"))
-                })?);
         } else {
             let _ = field.bytes().await;
         }
@@ -798,19 +838,11 @@ async fn parse_multipart_inputs(request: Request) -> Result<Vec<IngestInput>, Ap
     if let Some(url) = url {
         inputs.push(IngestInput::Url(url.trim().to_owned()));
     }
-    if let Some(path) = path {
-        inputs.push(IngestInput::File(std::path::PathBuf::from(path)));
-    }
     Ok(inputs)
 }
 
 fn json_ingest_inputs(payload: IngestJson) -> Vec<IngestInput> {
     let mut inputs = Vec::new();
-    if let Some(path) = payload.path
-        && !path.trim().is_empty()
-    {
-        inputs.push(IngestInput::File(std::path::PathBuf::from(path.trim())));
-    }
     if let Some(url) = payload.url
         && !url.trim().is_empty()
     {
@@ -1040,10 +1072,17 @@ async fn get_search(
         .get("limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(10)
-        .clamp(1, 50);
+        .clamp(1, 200);
+    let read_only = params
+        .get("read_only")
+        .is_some_and(|value| value == "1" || value == "true");
     let search_query = query.clone();
     let hits: Vec<SearchHit> = run_blocking(&state, move |service| {
-        service.vault_search(&search_query, limit)
+        if read_only {
+            vault_search_readonly(service.vault(), &search_query, limit)
+        } else {
+            service.vault_search(&search_query, limit)
+        }
     })
     .await?;
     Ok(Json(json!({ "query": query, "hits": hits })))
@@ -1057,7 +1096,21 @@ async fn post_ask(
     if question.is_empty() {
         return Err(ApiError::bad_request("question is required"));
     }
-    let result = run_blocking(&state, move |service| service.vault_ask(&question)).await?;
+    let vaults = payload.vaults;
+    let read_only = payload.read_only;
+    let result = run_blocking(&state, move |service| {
+        if !vaults.is_empty() {
+            let registry = Registry::load_default()
+                .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
+            vault_ask_registry(&question, &registry, &vaults)
+        } else if read_only {
+            let vault_id = service.vault().config().vault_id.clone();
+            vault_ask_multi(&question, &[(vault_id, service)])
+        } else {
+            service.vault_ask(&question)
+        }
+    })
+    .await?;
     Ok(Json(result))
 }
 
@@ -1136,10 +1189,7 @@ async fn post_sync(State(state): State<AppState>) -> Result<Json<git::SyncReport
 }
 
 async fn post_revert(State(state): State<AppState>) -> Result<Json<git::RevertReport>, ApiError> {
-    let report = run_blocking(&state, |service| {
-        git::revert_commit(service.vault()).map_err(PipelineError::Git)
-    })
-    .await?;
+    let report = run_blocking(&state, |service| service.vault_revert()).await?;
     Ok(Json(report))
 }
 

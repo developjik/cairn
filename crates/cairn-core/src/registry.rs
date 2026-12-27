@@ -169,6 +169,17 @@ impl Registry {
         }
     }
 
+    /// True when `path` is registered with read-only permission.
+    pub fn path_is_read_only(path: &Path) -> bool {
+        let Ok(registry) = Self::load_default() else {
+            return false;
+        };
+        registry
+            .resolve(path.to_string_lossy().as_ref())
+            .map(|entry| entry.read_only())
+            .unwrap_or(false)
+    }
+
     pub fn save_default(&self) -> Result<(), RegistryError> {
         self.save(Self::default_path())
     }

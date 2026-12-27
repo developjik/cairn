@@ -12,19 +12,19 @@ use crate::gate::{self, GateError};
 use crate::git::{self, CommitBatch, GitError};
 use crate::index::{self, IndexError, SearchHit, SearchIndex};
 use crate::llm::{
-    CancelFlag, CliKind, CliProvider, LlmError, LlmProvider, LlmRequest, Ollama, OpenAiCompatible,
-    PiProvider, extract_json,
+    CancelFlag, CliKind, CliProvider, FallbackProvider, LlmError, LlmProvider, LlmRequest, Ollama,
+    OpenAiCompatible, PiProvider, extract_json,
 };
 use crate::map_gen::{self, MapError, approx_tokens, build_maps};
 use crate::registry::Registry;
 use crate::vault::{Vault, VaultError, atomic_write};
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -202,13 +202,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError> {
+fn build_provider(vault: &Vault, adapter: &str) -> Result<Box<dyn LlmProvider>, PipelineError> {
     let config = vault.config();
-    let adapter = if config.llm.primary_adapter.trim().is_empty() {
-        config.llm.fallback_adapter.trim()
-    } else {
-        config.llm.primary_adapter.trim()
-    };
     match adapter {
         "pi" => {
             let profile = config.llm.pi_profile.trim();
@@ -253,6 +248,29 @@ fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError>
         other => Err(PipelineError::InvalidArgument(format!(
             "unsupported llm adapter in vault.toml: {other}"
         ))),
+    }
+}
+
+fn select_provider(vault: &Vault) -> Result<Box<dyn LlmProvider>, PipelineError> {
+    let config = vault.config();
+    let configured_primary = config.llm.primary_adapter.trim();
+    let configured_fallback = config.llm.fallback_adapter.trim();
+    let (primary_name, fallback_name) = if configured_primary.is_empty() {
+        (configured_fallback, "")
+    } else {
+        (configured_primary, configured_fallback)
+    };
+    if primary_name.is_empty() {
+        return Err(PipelineError::InvalidArgument(
+            "primary_adapter is empty in vault.toml".to_owned(),
+        ));
+    }
+    let primary = build_provider(vault, primary_name)?;
+    if !fallback_name.is_empty() && fallback_name != primary_name {
+        let fallback = build_provider(vault, fallback_name)?;
+        Ok(Box::new(FallbackProvider::new(primary, fallback)))
+    } else {
+        Ok(primary)
     }
 }
 
@@ -542,6 +560,15 @@ impl VaultService {
     pub fn vault(&self) -> &Vault {
         &self.vault
     }
+    fn ensure_writable(&self) -> Result<(), PipelineError> {
+        if Registry::path_is_read_only(self.vault.root()) {
+            return Err(PipelineError::InvalidArgument(format!(
+                "vault {} is registered read-only; write operations are disabled",
+                self.vault.root().display()
+            )));
+        }
+        Ok(())
+    }
 
     pub fn provider_id(&self) -> &'static str {
         self.provider.id()
@@ -680,6 +707,8 @@ impl VaultService {
     // ---------------------------------------------------------------------
 
     pub fn vault_ingest(&self, input: &IngestInput) -> Result<SourceRecord, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
         let now = now_unix();
         let record = match input {
             IngestInput::File(path) => self.vault.ingest_file(path, now)?,
@@ -736,6 +765,8 @@ impl VaultService {
         &self,
         cancel: CancelFlag,
     ) -> Result<CompileResult, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
         let mut queue = self.load_queue()?;
         let existing_nodes = self.vault.read_nodes()?;
         let cited: BTreeSet<SourceId> = existing_nodes
@@ -1200,6 +1231,8 @@ impl VaultService {
         choice: ConflictResolutionChoice,
         condition: Option<String>,
     ) -> Result<ResolveConflictResult, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
         let id = ConflictId::parse(conflict_id.trim())
             .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
         let conflict = self.vault.read_conflict(&id)?;
@@ -1306,7 +1339,15 @@ impl VaultService {
     // ---------------------------------------------------------------------
 
     pub fn vault_sync(&self) -> Result<git::SyncReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
         Ok(git::sync(&self.vault)?)
+    }
+
+    pub fn vault_revert(&self) -> Result<git::RevertReport, PipelineError> {
+        self.ensure_writable()?;
+        let _lock = self.vault.lock_writes()?;
+        Ok(git::revert_commit(&self.vault)?)
     }
 
     // ---------------------------------------------------------------------
@@ -2205,9 +2246,15 @@ fn parse_map_topics(root_map: Option<&str>) -> Vec<String> {
             }
         }
         if let Some(rest) = trimmed.strip_prefix("- [")
-            && let Some((slug, _)) = rest.split_once("](")
-            && slug.ends_with(".md")
-            && let Some(slug) = slug.strip_suffix(".md")
+            && let Some((_, target)) = rest.split_once("](")
+            && let Some(target) = target.split(')').next()
+            && let Some(slug) = target.strip_suffix(".md")
+            && TopicSlug::parse(slug).is_ok()
+        {
+            topics.insert(slug.to_owned());
+        }
+        if let Some((slug, count)) = trimmed.split_once(' ')
+            && count.trim().parse::<usize>().is_ok()
             && TopicSlug::parse(slug).is_ok()
         {
             topics.insert(slug.to_owned());
@@ -2666,164 +2713,29 @@ fn readonly_search(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>, PipelineError> {
-    if limit == 0 {
+    if limit == 0 || query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut tokens: Vec<String> = trimmed
-        .split(|ch: char| !ch.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.sort();
-    tokens.dedup();
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-    let needle_full = trimmed.to_lowercase();
-    let mut hits: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
     let nodes = vault.read_nodes()?;
-    let visible = |node: &KnowledgeNode| {
-        !matches!(
-            node.status,
-            NodeStatus::Superseded { .. } | NodeStatus::Archived
-        )
-    };
-
     let db_path = index::index_db_path(vault.root());
-    if db_path.is_file()
-        && let Ok(index_hits) = readonly_index_search(&db_path, &tokens, &needle_full)
-    {
-        for hit in index_hits {
-            if let Some(node) = nodes.get(&hit.node_id)
-                && visible(node)
-            {
-                hits.insert(
-                    hit.node_id.clone(),
-                    SearchHit {
-                        node_id: hit.node_id,
-                        title: node.title.clone(),
-                        summary: node.summary.clone(),
-                        score: hit.score,
-                        expanded: false,
-                    },
-                );
-            }
+    let mut hits = if db_path.is_file() {
+        match index::search_readonly(&db_path, query, limit) {
+            Ok(hits) => hits,
+            Err(_) => index::search_nodes_readonly(&nodes, query, limit)?,
         }
-    }
-    for node in nodes.values() {
-        if !visible(node) {
-            continue;
-        }
-        let topics = node
-            .topics
-            .iter()
-            .map(|topic| topic.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let haystack = format!(
-            "{} {} {} {} {}",
-            node.title,
-            node.summary,
-            node.body,
-            topics,
-            node.entities.join(" ")
-        )
-        .to_lowercase();
-        let score = score_text(&haystack, &tokens, &needle_full);
-        if score <= 0.0 {
-            continue;
-        }
-        let replace = hits
-            .get(&node.id)
-            .is_none_or(|existing| score > existing.score);
-        if replace {
-            hits.insert(
-                node.id.clone(),
-                SearchHit {
-                    node_id: node.id.clone(),
-                    title: node.title.clone(),
-                    summary: node.summary.clone(),
-                    score,
-                    expanded: false,
-                },
-            );
-        }
-    }
-
-    let mut list: Vec<SearchHit> = hits.into_values().collect();
-    list.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.node_id.cmp(&right.node_id))
-    });
-    list.truncate(limit);
-    Ok(list)
-}
-
-fn readonly_index_search(
-    db_path: &Path,
-    tokens: &[String],
-    needle_full: &str,
-) -> Result<Vec<SearchHit>, PipelineError> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
-    let mut statement = conn
-        .prepare("SELECT node_id, title, summary, entities, body FROM nodes_fts_word")
-        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
+    } else {
+        index::search_nodes_readonly(&nodes, query, limit)?
+    };
+    hits.retain(|hit| {
+        nodes.get(&hit.node_id).is_some_and(|node| {
+            !matches!(
+                node.status,
+                NodeStatus::Superseded { .. } | NodeStatus::Archived
+            )
         })
-        .map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
-    let mut hits = Vec::new();
-    for row in rows {
-        let (node_id, title, summary, entities, body) =
-            row.map_err(|error| PipelineError::Index(IndexError::Sqlite(error)))?;
-        let haystack = format!("{title} {summary} {entities} {body}").to_lowercase();
-        let score = score_text(&haystack, tokens, needle_full);
-        if score <= 0.0 {
-            continue;
-        }
-        let node_id = NodeId::parse(&node_id)
-            .map_err(|error| PipelineError::InvalidArgument(error.to_string()))?;
-        hits.push(SearchHit {
-            node_id,
-            title,
-            summary,
-            score,
-            expanded: false,
-        });
-    }
+    });
+    hits.truncate(limit);
     Ok(hits)
-}
-
-fn score_text(haystack: &str, tokens: &[String], needle_full: &str) -> f64 {
-    let mut score = 0.0;
-    if !needle_full.is_empty() && haystack.contains(needle_full) {
-        score += 3.0;
-    }
-    for token in tokens {
-        let count = haystack.matches(token.as_str()).count();
-        if count > 0 {
-            score += count.min(5) as f64;
-        }
-    }
-    if score > 0.0 { score } else { 0.0 }
 }
 
 fn build_multi_answer_request(
@@ -2950,37 +2862,135 @@ fn multi_evidence_fallback(
     }
 }
 
+fn validate_public_url(input: &str) -> Result<url::Url, PipelineError> {
+    let parsed = url::Url::parse(input)
+        .map_err(|error| PipelineError::InvalidArgument(format!("invalid URL {input}: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(PipelineError::InvalidArgument(format!(
+            "unsupported URL scheme: {}",
+            parsed.scheme()
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(PipelineError::InvalidArgument(format!(
+            "URL has no host: {input}"
+        )));
+    };
+    if let Some(url::Host::Domain(domain)) = parsed.host() {
+        let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return Err(PipelineError::InvalidArgument(format!(
+                "URL host {host} is local and blocked"
+            )));
+        }
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        PipelineError::InvalidArgument(format!("URL has no usable port: {input}"))
+    })?;
+    let addresses = (host, port).to_socket_addrs().map_err(|error| {
+        PipelineError::HttpClient(format!("cannot resolve URL host {host}: {error}"))
+    })?;
+    let mut resolved = false;
+    for address in addresses {
+        resolved = true;
+        if is_blocked_ip(address.ip()) {
+            return Err(PipelineError::InvalidArgument(format!(
+                "URL host {host} resolves to a local or private address and is blocked"
+            )));
+        }
+    }
+    if !resolved {
+        return Err(PipelineError::HttpClient(format!(
+            "URL host {host} resolved to no addresses"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_blocked_ipv4(ip),
+        IpAddr::V6(ip) => is_blocked_ipv6(ip),
+    }
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+}
+
 fn fetch_url(url: &str) -> Result<(String, Vec<u8>), PipelineError> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(PipelineError::InvalidArgument(format!(
-            "unsupported URL scheme: {trimmed}"
-        )));
-    }
+    let mut current = validate_public_url(trimmed)?;
     let agent = ureq::AgentBuilder::new()
         .timeout(FALLBACK_HTTP_TIMEOUT)
+        .redirects(0)
         .build();
-    let response = agent
-        .get(trimmed)
-        .call()
-        .map_err(|error| PipelineError::HttpClient(error.to_string()))?;
-    let content_type = response
-        .header("content-type")
-        .unwrap_or("text/plain")
-        .to_ascii_lowercase();
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take((MAX_URL_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| PipelineError::HttpClient(error.to_string()))?;
-    if bytes.len() > MAX_URL_BYTES {
-        return Err(PipelineError::HttpClient(format!(
-            "response exceeds {MAX_URL_BYTES} bytes"
-        )));
+    for _ in 0..6 {
+        let response = match agent.get(current.as_str()).call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) if (300..400).contains(&code) => {
+                let location = response
+                    .header("location")
+                    .ok_or_else(|| {
+                        PipelineError::HttpClient(format!(
+                            "redirect from {current} has no location header"
+                        ))
+                    })?
+                    .to_owned();
+                let next = current.join(&location).map_err(|error| {
+                    PipelineError::HttpClient(format!("invalid redirect URL {location}: {error}"))
+                })?;
+                current = validate_public_url(next.as_str())?;
+                continue;
+            }
+            Err(error) => {
+                return Err(PipelineError::HttpClient(error.to_string()));
+            }
+        };
+        let content_type = response
+            .header("content-type")
+            .unwrap_or("text/plain")
+            .to_ascii_lowercase();
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take((MAX_URL_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| PipelineError::HttpClient(error.to_string()))?;
+        if bytes.len() > MAX_URL_BYTES {
+            return Err(PipelineError::HttpClient(format!(
+                "response exceeds {MAX_URL_BYTES} bytes"
+            )));
+        }
+        let name = url_file_name(current.as_str(), &content_type);
+        return Ok((name, bytes));
     }
-    let name = url_file_name(trimmed, &content_type);
-    Ok((name, bytes))
+    Err(PipelineError::HttpClient(format!(
+        "too many redirects while fetching {trimmed}"
+    )))
 }
 
 fn url_file_name(url: &str, content_type: &str) -> String {
@@ -3022,7 +3032,7 @@ fn url_file_name(url: &str, content_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::url_file_name;
+    use super::{parse_map_topics, url_file_name};
 
     #[test]
     fn url_file_name_treats_html_content_type_as_html() {
@@ -3038,5 +3048,21 @@ mod tests {
             url_file_name("https://example.com/data", "application/json"),
             "data.json"
         );
+    }
+
+    #[test]
+    fn parse_map_topics_accepts_compact_links_and_minimal_rows() {
+        let compact = "# Knowledge Map\n\n- [topic-00](topic-00.md) - 2 nodes\n- [topic-01](topic-01.md) - 1 node\n";
+        assert_eq!(
+            parse_map_topics(Some(compact)),
+            vec!["topic-00", "topic-01"]
+        );
+        let minimal = "# Knowledge Map\n\ntopic-00 2\ntopic-01 1\n";
+        assert_eq!(
+            parse_map_topics(Some(minimal)),
+            vec!["topic-00", "topic-01"]
+        );
+        let detailed = "# Knowledge Map\n\n## topic-00\n\n- node\n";
+        assert_eq!(parse_map_topics(Some(detailed)), vec!["topic-00"]);
     }
 }
