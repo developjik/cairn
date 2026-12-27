@@ -49,7 +49,7 @@ Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 �
 
 > 두 번째 실행부터는 앱 아이콘을 더블클릭만 하면 됩니다.
 
-터미널에서만 쓰고 싶다면 Releases의 `cairn-0.5.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다.
+터미널에서만 쓰고 싶다면 Releases의 `cairn-0.5.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다. Linux x86_64와 Windows x86_64용 CLI/서버 아카이브도 Releases에 함께 올라갑니다.
 
 ### 2. AI 설정 (처음 한 번만)
 
