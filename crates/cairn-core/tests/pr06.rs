@@ -797,6 +797,33 @@ fn compile_repairs_llm_citation_hash_deterministically() {
 }
 
 #[test]
+fn search_uses_token_fallback_for_long_natural_language_query() {
+    let temp = TestDir::new();
+    let service = open_service(&temp, MockLlm::new(answer_responder));
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "예약정책.md".to_owned(),
+            text: "# 주문 부분 예약 정책\n\n가용 재고가 부족하면 가용 수량만큼 먼저 예약하고 나머지는 미예약으로 남긴다.\n"
+                .to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let query = "주문 부분 예약 정책은 어떻게 처리하나요?";
+    let strict = service.vault_search(query, 10).expect("search");
+    assert!(
+        !strict.is_empty(),
+        "token fallback should find a hit: {strict:?}"
+    );
+    assert!(strict.iter().any(|hit| hit.title.contains("예약")));
+    let readonly = cairn_core::pipeline::vault_search_readonly(service.vault(), query, 10)
+        .expect("readonly search");
+    assert!(
+        !readonly.is_empty(),
+        "readonly fallback should find a hit: {readonly:?}"
+    );
+}
+
+#[test]
 fn compile_rejects_nodes_that_do_not_match_default_language() {
     let temp = TestDir::new();
     let service = open_service(

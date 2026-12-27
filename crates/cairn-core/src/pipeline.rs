@@ -1428,7 +1428,11 @@ impl VaultService {
     pub fn vault_search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, PipelineError> {
         let mut index = SearchIndex::open(self.vault.root())?;
         index.sync(&self.vault)?;
-        Ok(index.search(query, limit)?)
+        let hits = index.search(query, limit)?;
+        if hits.len() >= limit {
+            return Ok(hits);
+        }
+        merge_token_search(query, limit, hits, |term| Ok(index.search(term, limit)?))
     }
 
     // ---------------------------------------------------------------------
@@ -3040,6 +3044,48 @@ fn search_question(
     Ok((hits, queries))
 }
 
+fn merge_token_search<F>(
+    query: &str,
+    limit: usize,
+    initial: Vec<SearchHit>,
+    mut search: F,
+) -> Result<Vec<SearchHit>, PipelineError>
+where
+    F: FnMut(&str) -> Result<Vec<SearchHit>, PipelineError>,
+{
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut merged: BTreeMap<NodeId, SearchHit> = BTreeMap::new();
+    for hit in initial {
+        merged.insert(hit.node_id.clone(), hit);
+    }
+    for token in query.split(|ch: char| !ch.is_alphanumeric()) {
+        let lowered = token.to_lowercase();
+        if lowered.chars().count() < 2 || QUESTION_STOPWORDS.contains(&lowered.as_str()) {
+            continue;
+        }
+        for hit in search(&lowered)? {
+            match merged.get(&hit.node_id) {
+                Some(existing) if existing.score >= hit.score => {}
+                _ => {
+                    merged.insert(hit.node_id.clone(), hit);
+                }
+            }
+        }
+    }
+    let mut hits: Vec<SearchHit> = merged.into_values().collect();
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.node_id.cmp(&right.node_id))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
 fn parse_map_topics(root_map: Option<&str>) -> Vec<String> {
     let Some(root) = root_map else {
         return Vec::new();
@@ -3538,6 +3584,20 @@ pub fn vault_search_readonly(
 }
 
 fn readonly_search(
+    vault: &Vault,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, PipelineError> {
+    let hits = readonly_search_raw(vault, query, limit)?;
+    if hits.len() >= limit {
+        return Ok(hits);
+    }
+    merge_token_search(query, limit, hits, |term| {
+        readonly_search_raw(vault, term, limit)
+    })
+}
+
+fn readonly_search_raw(
     vault: &Vault,
     query: &str,
     limit: usize,
