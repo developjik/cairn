@@ -8,7 +8,7 @@ set -eu
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_DIR"
 
-VERSION=${VERSION:-0.4.0}
+VERSION=${VERSION:-0.5.0}
 DIST="$REPO_DIR/dist"
 STAGE="$DIST/stage"
 APP="$STAGE/Cairn.app"
@@ -74,10 +74,6 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bi
 VAULT=${CAIRN_VAULT:-"${HOME}/Documents/Cairn Vault"}
 if [ ! -f "${VAULT}/vault.toml" ]; then
   "${BIN}" --vault "${VAULT}" --init-only >/dev/null
-  if [ "${CAIRN_SKIP_SETUP_UI:-}" != "1" ]; then
-    /usr/bin/osascript -e 'display dialog "처음 설정이 필요합니다.\n\n열린 vault.toml의 [llm] 설정을 한 번만 확인해 주세요.\n설정이 끝나면 이 앱을 다시 열면 됩니다." buttons {"확인"} default button 1' >/dev/null 2>&1 || true
-    /usr/bin/open -e "${VAULT}/vault.toml" >/dev/null 2>&1 || true
-  fi
 fi
 
 exec "${BIN}" --vault "${VAULT}" "$@"

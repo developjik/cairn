@@ -442,6 +442,7 @@ pub fn router(state: AppState) -> Router {
         .route("/app.js", get(app_js))
         .route("/favicon.svg", get(favicon))
         .route("/api/session", post(post_session))
+        .route("/api/setup", get(get_setup).post(post_setup))
         .route("/api/map", get(get_map))
         .route("/api/ingest", post(post_ingest))
         .route("/api/compile", post(post_compile))
@@ -736,6 +737,85 @@ async fn get_map(
     })
     .await?;
     Ok(Json(response))
+}
+
+async fn get_setup(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let status = state.service.vault_status()?;
+    let config = state.service.vault().config();
+    Ok(Json(json!({
+        "vault_name": config.name,
+        "default_language": config.default_language,
+        "llm": config.llm,
+        "ingest": config.ingest,
+        "first_run": status.node_count == 0 && status.pending_queue == 0,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetupUpdate {
+    primary_adapter: String,
+    provider: String,
+    model: String,
+    fallback_adapter: String,
+    pi_profile: String,
+    doc_converter: String,
+    default_language: String,
+}
+
+async fn post_setup(
+    State(state): State<AppState>,
+    Json(payload): Json<SetupUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    const ADAPTERS: [&str; 6] = [
+        "pi",
+        "claude_cli",
+        "codex_cli",
+        "gemini_cli",
+        "http",
+        "ollama",
+    ];
+    let primary = payload.primary_adapter.trim();
+    if !ADAPTERS.contains(&primary) {
+        return Err(ApiError::bad_request("unsupported primary_adapter"));
+    }
+    let fallback = payload.fallback_adapter.trim();
+    if !fallback.is_empty() && !ADAPTERS.contains(&fallback) {
+        return Err(ApiError::bad_request("unsupported fallback_adapter"));
+    }
+    let language = payload.default_language.trim().to_ascii_lowercase();
+    if language.is_empty()
+        || language.len() > 20
+        || !language
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(ApiError::bad_request("invalid default_language"));
+    }
+    let vault = state.service.vault();
+    let mut config = vault.config().clone();
+    config.llm.primary_adapter = primary.to_owned();
+    config.llm.provider = payload.provider.trim().to_owned();
+    config.llm.model = payload.model.trim().to_owned();
+    config.llm.fallback_adapter = fallback.to_owned();
+    config.llm.pi_profile = if payload.pi_profile.trim().is_empty() {
+        "isolated".to_owned()
+    } else {
+        payload.pi_profile.trim().to_owned()
+    };
+    config.ingest.doc_converter = payload.doc_converter.trim().to_owned();
+    config.default_language = language;
+    config
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let serialized = toml::to_string_pretty(&config)
+        .map_err(|error| ApiError::internal(format!("failed to serialize config: {error}")))?;
+    cairn_core::atomic_write(&vault.root().join("vault.toml"), serialized.as_bytes())
+        .map_err(|error| ApiError::internal(format!("failed to write vault.toml: {error}")))?;
+    Ok(Json(json!({
+        "ok": true,
+        "restart_required": true,
+        "message": "설정을 저장했습니다. 앱을 다시 시작하면 적용됩니다."
+    })))
 }
 
 async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse>, ApiError> {

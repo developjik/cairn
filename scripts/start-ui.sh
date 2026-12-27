@@ -22,7 +22,7 @@ VAULT=${CAIRN_VAULT:-"$HOME/Documents/Cairn Vault"}
 if [ ! -f "$VAULT/vault.toml" ]; then
   echo "새 지식 보관함을 만듭니다: $VAULT"
   "$BIN" --vault "$VAULT" --init-only >/dev/null
-  echo "보관함이 만들어졌습니다. AI 연결 설정은 README의 'AI 설정'을 한 번만 확인해 주세요."
+  echo "보관함이 만들어졌습니다. 브라우저의 AI 설정 마법사에서 AI 연결을 확인해 주세요."
   echo "설정 파일: $VAULT/vault.toml"
 fi
 

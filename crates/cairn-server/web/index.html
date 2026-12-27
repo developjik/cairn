@@ -31,6 +31,7 @@
           <span class="tab-label">검토 · 상태</span><span class="tab-sub">Review &amp; Health</span>
         </button>
       </nav>
+      <button id="setup-open" class="btn ghost small" type="button" data-testid="setup-open">AI 설정</button>
       <div class="statusbar" id="statusbar" data-testid="statusbar" aria-live="polite">
         <span class="chip skeleton">노드 …</span>
         <span class="chip skeleton">대기열 …</span>
@@ -247,6 +248,62 @@
       </section>
     </main>
 
+    <div id="setup-modal" class="drawer hidden" aria-hidden="true">
+      <div class="drawer-card">
+        <div class="drawer-head">
+          <h3>AI 설정 마법사</h3>
+          <button id="setup-close" class="btn ghost small" type="button" aria-label="닫기">✕</button>
+        </div>
+        <p class="muted small">저장한 설정은 앱을 다시 시작해야 적용됩니다. API 주소·키는 환경 변수 <code>CAIRN_HTTP_BASE_URL</code>, <code>CAIRN_HTTP_API_KEY</code>로 전달합니다.</p>
+        <div class="form-block">
+          <label for="setup-adapter">LLM 어댑터</label>
+          <select id="setup-adapter" class="input" data-testid="setup-adapter">
+            <option value="pi">Pi 구독 계정 (기본)</option>
+            <option value="claude_cli">Claude CLI</option>
+            <option value="codex_cli">Codex CLI</option>
+            <option value="gemini_cli">Gemini CLI</option>
+            <option value="http">OpenAI 호환 API</option>
+            <option value="ollama">로컬 Ollama</option>
+          </select>
+        </div>
+        <div class="form-block">
+          <label for="setup-provider">Provider</label>
+          <input id="setup-provider" class="input" type="text" placeholder="예: openai-codex 또는 openai-compatible">
+        </div>
+        <div class="form-block">
+          <label for="setup-model">Model</label>
+          <input id="setup-model" class="input" type="text" placeholder="예: qwen3:8b 또는 gpt-4.1-mini">
+        </div>
+        <div class="form-block">
+          <label for="setup-pi-profile">Pi 프로필</label>
+          <input id="setup-pi-profile" class="input" type="text" placeholder="isolated, user, 또는 프로필 경로">
+        </div>
+        <div class="form-block">
+          <label for="setup-fallback">Fallback 어댑터 (선택)</label>
+          <select id="setup-fallback" class="input">
+            <option value="">없음</option>
+            <option value="pi">Pi</option>
+            <option value="claude_cli">Claude CLI</option>
+            <option value="codex_cli">Codex CLI</option>
+            <option value="gemini_cli">Gemini CLI</option>
+            <option value="http">OpenAI 호환 API</option>
+            <option value="ollama">로컬 Ollama</option>
+          </select>
+        </div>
+        <div class="form-block">
+          <label for="setup-language">기본 언어</label>
+          <input id="setup-language" class="input" type="text" placeholder="ko">
+        </div>
+        <div class="form-block">
+          <label for="setup-converter">문서 변환기 (doc_converter, 선택)</label>
+          <input id="setup-converter" class="input" type="text" placeholder="예: markitdown">
+        </div>
+        <div class="form-block">
+          <button id="setup-save" class="btn primary" data-testid="setup-save" type="button">설정 저장</button>
+        </div>
+        <p id="setup-hint" class="muted small"></p>
+      </div>
+    </div>
     <div id="source-drawer" class="drawer hidden" aria-hidden="true">
       <div class="drawer-card">
         <div class="drawer-head">

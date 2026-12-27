@@ -1455,11 +1455,76 @@
     }
   }
 
+  async function loadSetup() {
+    const data = await api('/api/setup');
+    const llm = data.llm || {};
+    const ingest = data.ingest || {};
+    $('#setup-adapter').value = llm.primary_adapter || 'pi';
+    $('#setup-provider').value = llm.provider || '';
+    $('#setup-model').value = llm.model || '';
+    $('#setup-pi-profile').value = llm.pi_profile || 'isolated';
+    $('#setup-fallback').value = llm.fallback_adapter || '';
+    $('#setup-language').value = data.default_language || 'ko';
+    $('#setup-converter').value = ingest.doc_converter || '';
+    return data;
+  }
+
+  async function openSetupModal() {
+    const modal = $('#setup-modal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    modal.setAttribute('aria-hidden', 'false');
+    try {
+      await loadSetup();
+      $('#setup-hint').textContent = '';
+    } catch (error) {
+      $('#setup-hint').textContent = error.message;
+    }
+  }
+
+  function closeSetupModal() {
+    const modal = $('#setup-modal');
+    if (!modal) return;
+    modal.classList.add('hidden');
+    modal.setAttribute('aria-hidden', 'true');
+    sessionStorage.setItem('cairn-setup-dismissed', '1');
+  }
+
+  async function saveSetup() {
+    const button = $('#setup-save');
+    if (button) button.disabled = true;
+    try {
+      const payload = {
+        primary_adapter: $('#setup-adapter').value,
+        provider: $('#setup-provider').value,
+        model: $('#setup-model').value,
+        pi_profile: $('#setup-pi-profile').value,
+        fallback_adapter: $('#setup-fallback').value,
+        doc_converter: $('#setup-converter').value,
+        default_language: $('#setup-language').value,
+      };
+      const result = await api('/api/setup', { method: 'POST', body: payload });
+      $('#setup-hint').textContent = result.message || '설정을 저장했습니다. 앱을 다시 시작해야 적용됩니다.';
+      toast('설정을 저장했습니다. 앱을 다시 시작하면 적용됩니다.');
+    } catch (error) {
+      $('#setup-hint').textContent = error.message;
+      toast(error.message, 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   /* ------------------------------------------------------------------ */
   /* Event wiring                                                       */
   /* ------------------------------------------------------------------ */
 
   function bindEvents() {
+    $('#setup-open')?.addEventListener('click', openSetupModal);
+    $('#setup-close')?.addEventListener('click', closeSetupModal);
+    $('#setup-save')?.addEventListener('click', saveSetup);
+    $('#setup-modal')?.addEventListener('click', (event) => {
+      if (event.target === $('#setup-modal')) closeSetupModal();
+    });
     $$('.tab').forEach((button) => {
       button.addEventListener('click', () => switchTab(button.dataset.tab));
     });
@@ -1573,6 +1638,14 @@
       if (state.tab === 'review') await loadConflicts();
     } catch (error) {
       toast(error.message, 'error');
+    }
+    try {
+      const setup = await loadSetup();
+      if (setup.first_run && !sessionStorage.getItem('cairn-setup-dismissed')) {
+        await openSetupModal();
+      }
+    } catch {
+      // Setup is optional guidance; server auth/errors are already visible elsewhere.
     }
     setInterval(() => {
       if (!document.hidden) {

@@ -385,7 +385,7 @@ pub trait LlmProvider: Send + Sync {
 
 ## 10. 시각 UI 설계 (4개 관제 화면)
 
-`cairnd` 또는 `Cairn.app` 실행 시 로컬 HTTP 서버를 띄우고 기본 브라우저로 UI를 연다. `cairn` CLI는 서버를 내장하지 않는다. 정적 자산(`crates/cairn-server/web/`)은 외부 CDN 없이 빌드 시 `cairnd` 바이너리에 임베드한다.
+`cairnd` 또는 `Cairn.app` 실행 시 로컬 HTTP 서버를 띄우고 기본 브라우저로 UI를 연다. `cairn` CLI는 서버를 내장하지 않는다. 정적 자산(`crates/cairn-server/web/`)은 외부 CDN 없이 빌드 시 `cairnd` 바이너리에 임베드한다. 첫 실행에는 빈 Vault를 감지해 AI 설정 마법사를 열고, `GET/POST /api/setup`으로 `vault.toml`의 어댑터·모델·문서 변환기·기본 언어를 저장한다(저장 후 앱 재시작 필요).
 
 1. **지식 지도(Map)**.
    - `GET /api/map` 데이터를 2단계 SVG 클러스터 지도로 렌더링한다.

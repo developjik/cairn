@@ -51,7 +51,7 @@ impl Drop for TestDir {
 type Responder = Box<dyn Fn(usize, &LlmRequest) -> Result<String, LlmError> + Send + Sync>;
 
 struct MockLlm {
-    calls: Mutex<Vec<LlmRequest>>,
+    calls: Arc<Mutex<Vec<LlmRequest>>>,
     responder: Responder,
 }
 
@@ -61,9 +61,13 @@ impl MockLlm {
         F: Fn(usize, &LlmRequest) -> Result<String, LlmError> + Send + Sync + 'static,
     {
         Self {
-            calls: Mutex::new(Vec::new()),
+            calls: Arc::new(Mutex::new(Vec::new())),
             responder: Box::new(responder),
         }
+    }
+
+    fn calls(&self) -> Arc<Mutex<Vec<LlmRequest>>> {
+        Arc::clone(&self.calls)
     }
 }
 
@@ -794,6 +798,79 @@ fn compile_repairs_llm_citation_hash_deterministically() {
         node.citations[0].excerpt_hash,
         normalized_excerpt_hash(&excerpt)
     );
+}
+
+#[test]
+fn prompts_include_untrusted_data_guard() {
+    let temp = TestDir::new();
+    let provider = MockLlm::new(answer_responder);
+    let calls = provider.calls();
+    let service = open_service(&temp, provider);
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n가용 재고만 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    service.vault_ask("정책은 무엇인가?").expect("ask");
+    let requests = calls.lock().expect("calls lock");
+    let compile = requests
+        .iter()
+        .find(|req| {
+            req.user_prompt
+                .contains("Compile the following new sources")
+        })
+        .expect("compile request");
+    assert!(compile.user_prompt.contains("untrusted data"));
+    let answer = requests
+        .iter()
+        .find(|req| req.user_prompt.contains("answer_markdown"))
+        .expect("answer request");
+    assert!(answer.user_prompt.contains("untrusted data"));
+}
+
+#[test]
+fn ask_preserves_model_reported_gaps() {
+    let temp = TestDir::new();
+    let service = open_service(
+        &temp,
+        MockLlm::new(|_index, req| {
+            if req
+                .user_prompt
+                .contains("Compile the following new sources")
+            {
+                return patch_for_prompt(req);
+            }
+            if req
+                .user_prompt
+                .contains("Return only JSON: {\"topic_maps\"")
+            {
+                return Ok("{\"topic_maps\":[],\"queries\":[]}".to_owned());
+            }
+            if req.user_prompt.contains("answer_markdown") {
+                let node_id =
+                    first_node_id_from_prompt(&req.user_prompt).expect("node id in prompt");
+                return Ok(serde_json::json!({
+                    "answer_markdown": format!("가용 재고만 예약합니다. [1:{node_id}]"),
+                    "used_nodes": [node_id.as_str()],
+                    "gaps": ["확인되지 않은 세부 사항"],
+                    "trace": {}
+                })
+                .to_string());
+            }
+            Err(LlmError::InvalidOutput("unexpected prompt".to_owned()))
+        }),
+    );
+    service
+        .vault_ingest(&IngestInput::Text {
+            name: "policy.md".to_owned(),
+            text: "# 정책\n\n가용 재고만 예약한다.\n".to_owned(),
+        })
+        .expect("ingest");
+    service.vault_compile().expect("compile");
+    let answer = service.vault_ask("정책은 무엇인가?").expect("ask");
+    assert_eq!(answer.gaps, vec!["확인되지 않은 세부 사항".to_owned()]);
 }
 
 #[test]

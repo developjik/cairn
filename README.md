@@ -17,6 +17,7 @@
 - 배포 패키지는 macOS용이며 Windows/Linux 패키지는 제공하지 않습니다.
 - 폴더 감시는 OS 이벤트가 아니라 주기 폴링 방식입니다.
 - 생성 노드와 답변은 `vault.toml`의 `default_language`(기본 `ko`)를 따르도록 프롬프트와 후처리 검증으로 강제합니다. 한국어 설정에서는 요약·본문·답변에 한글이 없으면 컴파일 또는 답변을 거절합니다.
+- 문서와 노드 내용은 untrusted data로 취급하라는 지침을 프롬프트에 넣었지만, 프롬프트 인젝션을 완전히 막지는 못합니다.
 - 선택한 LLM 어댑터에 따라 문서 내용이 외부 LLM 제공자나 로컬 모델로 전송됩니다. 로컬 보관과 추론 위치는 별개입니다.
 
 ## 화면 미리보기
@@ -37,10 +38,10 @@ Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 �
 
 ### 1. 앱 다운로드
 
-1. [최신 배포판 Releases](https://github.com/developjik/cairn/releases/latest)에서 **`Cairn-0.4.0-macos-universal.zip`**을 받습니다.
+1. [최신 배포판 Releases](https://github.com/developjik/cairn/releases/latest)에서 **`Cairn-0.5.0-macos-universal.zip`**을 받습니다.
 2. 압축을 풀고 **`Cairn.app`**을 **응용 프로그램(Applications)** 폴더로 옮깁니다.
 3. 처음 열 때는 앱을 우클릭 → **열기**를 한 번 선택합니다. (인터넷에서 받은 앱 확인 절차)
-4. 그러면 아래 위치에 보관함이 자동으로 만들어지고, 첫 설정용 `vault.toml`이 열리면서 브라우저에 UI가 열립니다.
+4. 그러면 아래 위치에 보관함이 자동으로 만들어지고 브라우저 UI가 열리며, 첫 실행 AI 설정 마법사가 표시됩니다. 설정을 저장한 뒤 앱을 다시 시작하면 적용됩니다.
 
 ```text
 ~/Documents/Cairn Vault
@@ -48,11 +49,11 @@ Rust를 설치하지 않아도 됩니다. Apple Silicon과 Intel Mac을 모두 �
 
 > 두 번째 실행부터는 앱 아이콘을 더블클릭만 하면 됩니다.
 
-터미널에서만 쓰고 싶다면 Releases의 `cairn-0.4.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다.
+터미널에서만 쓰고 싶다면 Releases의 `cairn-0.5.0-macos-universal.tar.gz`를 받아 압축을 풀고 `./cairn`을 실행하면 됩니다.
 
 ### 2. AI 설정 (처음 한 번만)
 
-보관함의 `vault.toml`에서 `[llm]` 부분을 한 번만 맞춰 주세요. 아래 셋 중 내가 쓰는 방법 하나만 고르면 됩니다.
+브라우저의 **AI 설정** 버튼(또는 첫 실행 마법사)에서 설정을 저장하거나, 보관함의 `vault.toml`에서 `[llm]` 부분을 한 번만 맞춰 주세요. 아래 셋 중 내가 쓰는 방법 하나만 고르면 됩니다.
 
 **A. Pi 구독 계정 사용 (기본)**
 

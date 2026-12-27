@@ -489,6 +489,81 @@ async fn missing_or_invalid_token_returns_401_for_all_endpoints() {
 }
 
 #[tokio::test]
+async fn setup_endpoint_reads_and_updates_vault_toml() {
+    let temp = TestDir::new();
+    let service = mock_service(&temp, answer_responder);
+    let state = server::AppState::new(service, TOKEN);
+    let app = server::router(state);
+
+    let initial =
+        json_response(send(&app, Method::GET, "/api/setup", Some(TOKEN), None, None).await).await;
+    assert_eq!(initial.0, StatusCode::OK);
+    assert_eq!(initial.1["first_run"], true);
+    assert_eq!(initial.1["llm"]["primary_adapter"], "pi");
+
+    let payload = json!({
+        "primary_adapter": "ollama",
+        "provider": "",
+        "model": "qwen3:8b",
+        "fallback_adapter": "http",
+        "pi_profile": "user",
+        "doc_converter": "markitdown",
+        "default_language": "ko"
+    });
+    let saved = json_response(
+        send(
+            &app,
+            Method::POST,
+            "/api/setup",
+            Some(TOKEN),
+            Some(json_body(payload)),
+            Some("application/json"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK);
+    assert_eq!(saved.1["restart_required"], true);
+    let config_text = fs::read_to_string(temp.vault_path().join("vault.toml")).expect("vault.toml");
+    assert!(
+        config_text.contains("primary_adapter = \"ollama\""),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("model = \"qwen3:8b\""),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("fallback_adapter = \"http\""),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("doc_converter = \"markitdown\""),
+        "{config_text}"
+    );
+
+    let bad = json!({
+        "primary_adapter": "unsupported",
+        "provider": "",
+        "model": "",
+        "fallback_adapter": "",
+        "pi_profile": "isolated",
+        "doc_converter": "",
+        "default_language": "ko"
+    });
+    let rejected = send(
+        &app,
+        Method::POST,
+        "/api/setup",
+        Some(TOKEN),
+        Some(json_body(bad)),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn full_http_flow_ingest_compile_map_ask_slice_conflicts_sync_revert() {
     let temp = TestDir::new();
     let service = mock_service(&temp, answer_responder);
