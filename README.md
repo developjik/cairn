@@ -216,4 +216,6 @@ cargo build --release -p cairn-cli -p cairn-server
 
 브라우저 상호작용과 지도 줌·팬을 확인하려면 Playwright가 설치된 환경에서 `python3 scripts/ui-smoke.py`를 선택적으로 실행할 수 있습니다.
 
+실데이터 검색·컴파일 평가 파일럿 결과는 [평가 파일럿](docs/eval-pilot.md)에 정리되어 있습니다.
+
 초기 파도책방 데스크톱 프로토타입은 `archive/bookstore-prototype` 태그에 보존되어 있습니다.
